@@ -1,6 +1,7 @@
 """Fine-tune and evaluate a Qwen3 causal LM on LitTx."""
 
 import argparse
+import csv
 import json
 import math
 from pathlib import Path
@@ -24,11 +25,33 @@ def write_json(path, data):
     temporary.replace(path)
 
 
+def check_nf4(device, dtype):
+    try:
+        import bitsandbytes as bnb
+
+        sample = torch.ones((64, 64), device=device, dtype=dtype)
+        packed, state = bnb.functional.quantize_4bit(
+            sample, quant_type="nf4", compress_statistics=True
+        )
+        bnb.functional.dequantize_4bit(packed, state)
+        torch.cuda.synchronize(device)
+    except (ImportError, OSError, RuntimeError, ValueError, NotImplementedError) as exc:
+        raise SystemExit(
+            f"bitsandbytes NF4 check failed on {device} with PyTorch CUDA "
+            f"{torch.version.cuda}. Install a PyTorch CUDA wheel with a matching "
+            f"bitsandbytes binary (see decoder_project/README.md).\n{exc}"
+        ) from None
+
+
 def load_model(model_id, revision, precision, training, adapter=None):
     if precision == "4bit" and not torch.cuda.is_available():
         raise SystemExit("4-bit training and evaluation require CUDA. Use --precision full for a tiny CPU smoke test.")
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
+    device_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU"
+    print(f"Using {device} ({device_name}), precision={precision}, dtype={dtype}", flush=True)
+    if precision == "4bit":
+        check_nf4(device, dtype)
     tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
@@ -118,9 +141,11 @@ def choice_logits(model, inputs, choice_ids):
 def evaluate(model, loader, choice_ids):
     model.eval()
     rows = []
+    loss_sum = 0.0
     for inputs, labels, ids in loader:
-        logits = choice_logits(model, inputs.to(model.device), choice_ids)
-        for row_id, gold, scores in zip(ids, labels.tolist(), logits.cpu()):
+        logits = choice_logits(model, inputs.to(model.device), choice_ids).cpu()
+        loss_sum += F.cross_entropy(logits, labels, reduction="sum").item()
+        for row_id, gold, scores in zip(ids, labels.tolist(), logits):
             rows.append({
                 "id": row_id,
                 "gold": LABELS[gold],
@@ -131,6 +156,7 @@ def evaluate(model, loader, choice_ids):
         [LABELS.index(row["gold"]) for row in rows],
         [LABELS.index(row["prediction"]) for row in rows],
     )
+    result["loss"] = loss_sum / len(rows)
     return result, rows
 
 
@@ -158,6 +184,28 @@ def train_epoch(model, loader, choice_ids, optimizer, accumulation):
             optimizer.zero_grad(set_to_none=True)
             pending = 0
     return running_loss / len(loader.dataset)
+
+
+def save_loss_history(output_dir, history):
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.ticker import MaxNLocator
+
+    with (output_dir / "loss.csv").open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(("epoch", "train_loss", "val_loss"))
+        writer.writerows(history)
+
+    epochs, train_losses, val_losses = zip(*history)
+    figure = Figure(figsize=(7, 4), layout="constrained")
+    FigureCanvasAgg(figure)
+    ax = figure.subplots()
+    ax.plot(epochs, train_losses, marker="o", label="Training")
+    ax.plot(epochs, val_losses, marker="o", label="Validation")
+    ax.set(xlabel="Epoch", ylabel="Mean cross-entropy")
+    ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+    ax.legend()
+    figure.savefig(output_dir / "loss.png", dpi=150)
 
 
 def train(args):
@@ -192,12 +240,19 @@ def train(args):
     }
     write_json(args.output_dir / "run.json", config)
     best_score = -math.inf
+    history = []
     for epoch in range(1, args.epochs + 1):
         loss = train_epoch(model, train_loader, choice_ids, optimizer, args.accumulation)
         result, rows = evaluate(model, val_loader, choice_ids)
         result.update(epoch=epoch, train_loss=loss)
         write_json(args.output_dir / f"val-epoch-{epoch}.json", result)
-        print(f"Epoch {epoch}: train loss {loss:.4f}, val micro-F1 {result['micro_f1']:.4f}", flush=True)
+        history.append((epoch, loss, result["loss"]))
+        save_loss_history(args.output_dir, history)
+        print(
+            f"Epoch {epoch}: train loss {loss:.4f}, val loss {result['loss']:.4f}, "
+            f"val micro-F1 {result['micro_f1']:.4f}",
+            flush=True,
+        )
         if result["micro_f1"] > best_score:
             best_score = result["micro_f1"]
             checkpoint = f"epoch-{epoch}"

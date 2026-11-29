@@ -18,11 +18,24 @@ git clone --branch final-project/decoder-only https://github.com/xiaolingHuang22
 cd LitTx_dataset
 python -m venv .venv
 source .venv/bin/activate
-# Install a CUDA build of PyTorch if your cluster requires a specific wheel.
+# Install a CUDA 12.8 build of PyTorch before the general requirements.
+python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
 python -m pip install -r decoder_project/requirements.txt
 python -c 'import torch; print(torch.__version__, torch.version.cuda); assert torch.cuda.is_available()'
 (cd dataset && python decrypt.py)
 ```
+
+Training and evaluation select the first visible CUDA GPU automatically and print its name at startup. The default `--precision 4bit` requires CUDA. The optional `--precision full` also prefers CUDA and falls back to CPU if no GPU is visible. Use a tiny local model when testing on CPU.
+
+If you already installed PyTorch with CUDA 13.2 and bitsandbytes reports a missing `libbitsandbytes_cuda132.so`, replace PyTorch in the active environment and refresh the project requirements:
+
+```bash
+python -m pip install --upgrade torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -r decoder_project/requirements.txt
+python -c 'import torch; print(torch.__version__, torch.version.cuda); assert torch.cuda.is_available()'
+```
+
+The CUDA version printed by `torch.version.cuda` should be `12.8` for this wheel. The driver’s reported CUDA version in `nvidia-smi` can differ. The startup check runs a small NF4 quantization and dequantization on the selected GPU before loading Qwen. The run directory is created after model and data setup succeeds.
 
 The existing decrypt script reads the supplied encrypted splits and writes `dataset/train.json`, `dataset/dev.json`, and `dataset/test.json`. Keep these files local. You can point the commands below to a different folder containing those filenames with `--data-dir`.
 
@@ -51,7 +64,7 @@ Add `--batch-size 1` if GPU memory is limited.
 python -m decoder_project.run train --seed 42 --output-dir runs/qwen3-lora
 ```
 
-The run folder contains `run.json` with the training settings and resolved model revision when available, validation metrics for each epoch, the saved adapters from improving epochs, and `best.json` identifying the selected adapter. `best-val-predictions.json` contains predictions from that epoch. Use a new output directory for each experiment. If you use `--revision` for reproducibility, pass the same value to the frozen runs.
+The run folder contains `run.json` with the training settings and resolved model revision when available, validation metrics for each epoch, the saved adapters from improving epochs, and `best.json` identifying the selected adapter. `best-val-predictions.json` contains predictions from that epoch. After each completed epoch, the command prints mean training and validation cross-entropy, writes both to `loss.csv`, and updates the headless `loss.png` plot. A one-epoch smoke test shows one point per split. Use a new output directory for each experiment. If you use `--revision` for reproducibility, pass the same value to the frozen runs.
 
 ## 4. Re-evaluate the selected adapter on validation
 
