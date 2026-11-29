@@ -9,7 +9,43 @@ This experiment uses the annotated therapy and condition spans to predict one re
 - Apply LoRA to the frozen model’s linear projection layers. The default uses NF4 4-bit weights with double quantization, LoRA rank 16, alpha 32, and dropout 0.05. Train with cross-entropy over the four choice logits from the final prompt position. This supervises the answer choice only. Defaults are four epochs, AdamW at `2e-4`, and a batch of two with eight gradient accumulation steps.
 - Train on the official 705 training rows and evaluate on all 280 validation rows after each epoch. Keep the checkpoint with the highest validation micro-F1. Ties keep the earlier epoch. Use the official 422 test rows for the final comparison after fixing the model and settings.
 
-## Set up on Cheaha or a lab server
+## Set up on Cheaha with Conda
+
+From the repository root, use a writable Conda environment with Python 3.12. If `littx` already uses Python 3.12, reuse it. Otherwise, create a separate environment so the original stays available.
+
+```bash
+# For a fresh environment only
+conda create -n littx-cheaha python=3.12 pip
+conda activate littx-cheaha
+# Or run "conda activate littx" to use your existing Python 3.12 environment.
+python -c 'import os,sys,sysconfig; p=sysconfig.get_path("purelib"); print(sys.executable,sys.version,p); assert sys.prefix == os.environ.get("CONDA_PREFIX") and os.access(p,os.W_OK)'
+python -m pip --version
+uname -m
+```
+
+If pip says it is defaulting to a user installation, resolve the environment path or permissions before installing. That message and the wheel lookup failure are separate clues. Wheel selection also depends on the Python version, architecture, platform tags, and access to the package index.
+
+For an x86-64 Cheaha node, try the published PyTorch 2.6.0 CUDA 12.4 wheel from the official index. It uses a Linux x86-64 wheel tag for Python 3.12. Use a driver that supports this CUDA build and verify CUDA inside the GPU allocation.
+
+```bash
+python -m pip install torch==2.6.0+cu124 --index-url https://download.pytorch.org/whl/cu124
+python -m pip install -r decoder_project/requirements.txt
+python -m pip check
+(cd dataset && python decrypt.py)
+```
+
+If the install still reports no matching distribution, check `python -m pip debug --verbose` for supported wheel tags and check whether the PyTorch index is reachable. If downloads are unavailable on the compute node, install into the same shared Conda environment from a Cheaha node that can reach the index, then activate it again inside your GPU allocation.
+
+```bash
+nvidia-smi
+python -c 'import torch; print(torch.__version__, torch.version.cuda); assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0))'
+```
+
+Keep Slurm’s GPU assignment. The 4 CPUs and 8 GB per CPU give 32 GB of host RAM. GPU memory depends on the assigned card and appears in `nvidia-smi`. Put the Hugging Face cache in writable scratch if your home quota is small, and keep the run directory on persistent storage. Conda setup and model downloads can be done before the timed GPU session if you have access to the same filesystem and a network-enabled node.
+
+Run the eight-example smoke test below first. Use its timing and the time remaining in the six-hour allocation to decide whether to start the full run or request another job. Training saves the best adapter after each improving epoch. A new training command starts fresh, while evaluation can reuse an adapter saved in a prior allocation through `--run-dir`.
+
+## Alternative setup for a lab server
 
 Run these commands from the repository root in an interactive or batch job with one CUDA GPU allocated. Use the Python and CUDA modules available on your server. On a lab server, set `CUDA_VISIBLE_DEVICES` to the GPU assigned to you if the scheduler does not set it. The environment needs Python 3.10 or newer and a CUDA-enabled PyTorch build compatible with the driver.
 
