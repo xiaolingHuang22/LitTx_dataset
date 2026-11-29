@@ -1,0 +1,81 @@
+# LitTx relation classification with Qwen3
+
+This experiment uses the annotated therapy and condition spans to predict one relation per sentence. The default model is [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B), a decoder-only language model in the same size class as the paper’s Llama-3.1-8B-Instruct.
+
+## Method
+
+- Mark both entity spans using LitTx’s inclusive token offsets. Present the marked sentence and four choices in Qwen’s chat template with thinking disabled. The choices represent Treats, Conditional Treatment, Negative Treatment, and Other. Their definitions follow the repository’s annotation guide.
+- Compare frozen Qwen with the fine-tuned model using the same prompt. Each prediction is the highest-scoring next token among the four choices. The reported probabilities are the softmax over these choices.
+- Apply LoRA to the frozen model’s linear projection layers. The default uses NF4 4-bit weights with double quantization, LoRA rank 16, alpha 32, and dropout 0.05. Train with cross-entropy over the four choice logits from the final prompt position. This supervises the answer choice only. Defaults are four epochs, AdamW at `2e-4`, and a batch of two with eight gradient accumulation steps.
+- Train on the official 705 training rows and evaluate on all 280 validation rows after each epoch. Keep the checkpoint with the highest validation micro-F1. Ties keep the earlier epoch. Use the official 422 test rows for the final comparison after fixing the model and settings.
+
+## Set up on Cheaha or a lab server
+
+Run these commands from the repository root in an interactive or batch job with one CUDA GPU allocated. Use the Python and CUDA modules available on your server. On a lab server, set `CUDA_VISIBLE_DEVICES` to the GPU assigned to you if the scheduler does not set it. The environment needs Python 3.10 or newer and a CUDA-enabled PyTorch build compatible with the driver.
+
+```bash
+git clone --branch final-project/decoder-only https://github.com/xiaolingHuang22/LitTx_dataset.git
+cd LitTx_dataset
+python -m venv .venv
+source .venv/bin/activate
+# Install a CUDA build of PyTorch if your cluster requires a specific wheel.
+python -m pip install -r decoder_project/requirements.txt
+python -c 'import torch; print(torch.__version__, torch.version.cuda); assert torch.cuda.is_available()'
+(cd dataset && python decrypt.py)
+```
+
+The existing decrypt script reads the supplied encrypted splits and writes `dataset/train.json`, `dataset/dev.json`, and `dataset/test.json`. Keep these files local. You can point the commands below to a different folder containing those filenames with `--data-dir`.
+
+The model is public. By default the first run downloads it from Hugging Face. Set `HF_HOME` to a writable scratch location with space for the full downloaded weights if your home directory has a quota. For an offline compute node, pre-download a model snapshot and pass its local directory via `--model-id`. Keep that directory accessible when reloading an adapter. An optional `--revision` pins a Hugging Face commit. Use the same revision for the frozen and fine-tuned experiments.
+
+## 1. Run a smoke test
+
+```bash
+python -m decoder_project.run train --epochs 1 --limit 8 --batch-size 1 \
+  --eval-batch-size 1 --output-dir runs/qwen3-smoke
+```
+
+This checks model loading, forward and backward passes, validation, and adapter saving on your GPU. The first eight rows of training and validation are used for speed. Use the full splits for reported scores. If training runs out of GPU memory, start with `--batch-size 1 --eval-batch-size 1` and raise `--accumulation` to 16 to keep the effective batch size. If necessary, use `--model-id Qwen/Qwen3-4B` for both frozen and trained runs and record the model change.
+
+## 2. Evaluate the frozen model on validation
+
+```bash
+python -m decoder_project.run eval --split val --output runs/qwen3-frozen-val.json
+```
+
+Add `--batch-size 1` if GPU memory is limited.
+
+## 3. Fine-tune and select the checkpoint
+
+```bash
+python -m decoder_project.run train --seed 42 --output-dir runs/qwen3-lora
+```
+
+The run folder contains `run.json` with the training settings and resolved model revision when available, validation metrics for each epoch, the saved adapters from improving epochs, and `best.json` identifying the selected adapter. `best-val-predictions.json` contains predictions from that epoch. Use a new output directory for each experiment. If you use `--revision` for reproducibility, pass the same value to the frozen runs.
+
+## 4. Re-evaluate the selected adapter on validation
+
+```bash
+python -m decoder_project.run eval --run-dir runs/qwen3-lora --split val \
+  --output runs/qwen3-lora-val.json
+```
+
+`--run-dir` reloads the selected adapter and its recorded base model from the training run.
+
+## 5. Evaluate on the held-out test set
+
+After finalizing the settings on validation, run both test comparisons.
+
+```bash
+python -m decoder_project.run eval --split test --output runs/qwen3-frozen-test.json
+python -m decoder_project.run eval --run-dir runs/qwen3-lora --split test \
+  --output runs/qwen3-lora-test.json
+```
+
+If you used a different base model or revision, pass the same `--model-id` or `--revision` to the frozen test command. A model evaluated with a local path also needs that path for the frozen command.
+
+## Compare results
+
+Each evaluation JSON contains the aggregate and per-class metrics, confusion matrix (gold rows, predicted columns), and one prediction with the four choice probabilities per LitTx ID. Scores are fractions. Multiply by 100 for comparison with the paper.
+
+The primary metric is four-way **micro-F1 over Treats, Conditional Treatment, and Negative Treatment**. Macro-F1 averages those three classes. Keep Other examples in evaluation so predictions to and from Other still count as errors for the scored classes. The published Llama baseline is **67.8 micro-F1 / 69.1 macro-F1**. Report per-class support alongside F1, especially for the four Negative Treatment examples on the test split. Use the same splits and scoring convention for the UltraBERT run.

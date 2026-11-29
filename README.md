@@ -1,5 +1,7 @@
 # LitTx: A New Treatment Relation Extraction Dataset
 
+[Final project method and run instructions](decoder_project/README.md)
+
 ## Setup
 
 ### 1. Dataset Access

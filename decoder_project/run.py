@@ -1,0 +1,283 @@
+"""Fine-tune and evaluate a Qwen3 causal LM on LitTx."""
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+import torch
+from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
+from torch.nn import functional as F
+from torch.utils.data import DataLoader
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, set_seed
+
+from .data import CHOICES, LABELS, OPTIONS, SYSTEM, metrics, read_split
+
+DEFAULT_MODEL = "Qwen/Qwen3-8B"
+DEFAULT_DATA = Path(__file__).resolve().parents[1] / "dataset"
+
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def load_model(model_id, revision, precision, training, adapter=None):
+    if precision == "4bit" and not torch.cuda.is_available():
+        raise SystemExit("4-bit training and evaluation require CUDA. Use --precision full for a tiny CPU smoke test.")
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
+    tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
+    tokenizer.padding_side = "left"
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    options = {"dtype": dtype}
+    if precision == "4bit":
+        options["device_map"] = {"": 0}
+        options["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=dtype,
+        )
+    model = AutoModelForCausalLM.from_pretrained(model_id, revision=revision, **options)
+    resolved_revision = getattr(model.config, "_commit_hash", None) or revision
+    if precision == "full":
+        model.to(device)
+    if training:
+        if precision == "4bit":
+            model = prepare_model_for_kbit_training(model)
+        model = get_peft_model(model, LoraConfig(
+            task_type="CAUSAL_LM",
+            r=16,
+            lora_alpha=32,
+            lora_dropout=0.05,
+            target_modules="all-linear",
+        ))
+    elif adapter:
+        model = PeftModel.from_pretrained(model, adapter)
+    return model, tokenizer, resolved_revision
+
+
+def encode(tokenizer, examples, max_tokens):
+    encoded = []
+    choice_ids = []
+    for example in examples:
+        prefix = tokenizer.apply_chat_template(
+            [
+                {"role": "system", "content": SYSTEM},
+                {"role": "user", "content": f"{example['text']}\n\n{OPTIONS}"},
+            ],
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+        ids = tokenizer.encode(prefix, add_special_tokens=False)
+        if len(ids) > max_tokens:
+            raise ValueError(
+                f"{example['id']} has {len(ids)} prompt tokens. Increase --max-tokens "
+                "to preserve the full sentence and marked entities."
+            )
+        row_choices = []
+        for letter in CHOICES:
+            with_answer = tokenizer.encode(prefix + letter, add_special_tokens=False)
+            if with_answer[:-1] != ids:
+                raise ValueError(f"Tokenizer does not append choice {letter} as one token.")
+            row_choices.append(with_answer[-1])
+        if len(set(row_choices)) != len(CHOICES):
+            raise ValueError("Answer choices must have distinct token IDs.")
+        if choice_ids and choice_ids != row_choices:
+            raise ValueError("Answer choice token IDs vary across prompts.")
+        choice_ids = row_choices
+        encoded.append({"input_ids": ids, "label": example["label"], "id": example["id"]})
+    return encoded, choice_ids
+
+
+def batches(rows, tokenizer, batch_size, shuffle=False):
+    def collate(examples):
+        inputs = tokenizer.pad(
+            [{"input_ids": row["input_ids"]} for row in examples],
+            padding=True,
+            return_tensors="pt",
+        )
+        return inputs, torch.tensor([row["label"] for row in examples]), [row["id"] for row in examples]
+
+    return DataLoader(rows, batch_size=batch_size, shuffle=shuffle, collate_fn=collate)
+
+
+def choice_logits(model, inputs, choice_ids):
+    # Left padding aligns the answer position across the batch.
+    output = model(**inputs, use_cache=False, logits_to_keep=1)
+    return output.logits[:, -1, choice_ids].float()
+
+
+@torch.inference_mode()
+def evaluate(model, loader, choice_ids):
+    model.eval()
+    rows = []
+    for inputs, labels, ids in loader:
+        logits = choice_logits(model, inputs.to(model.device), choice_ids)
+        for row_id, gold, scores in zip(ids, labels.tolist(), logits.cpu()):
+            rows.append({
+                "id": row_id,
+                "gold": LABELS[gold],
+                "prediction": LABELS[int(scores.argmax())],
+                "probabilities": dict(zip(LABELS, scores.softmax(dim=0).tolist())),
+            })
+    result = metrics(
+        [LABELS.index(row["gold"]) for row in rows],
+        [LABELS.index(row["prediction"]) for row in rows],
+    )
+    return result, rows
+
+
+def train_epoch(model, loader, choice_ids, optimizer, accumulation):
+    model.train()
+    optimizer.zero_grad(set_to_none=True)
+    running_loss = 0.0
+    pending = 0
+    for step, (inputs, labels, _) in enumerate(loader, 1):
+        logits = choice_logits(model, inputs.to(model.device), choice_ids)
+        loss = F.cross_entropy(logits, labels.to(model.device), reduction="sum")
+        loss.backward()
+        pending += len(labels)
+        running_loss += float(loss.detach())
+        if step % accumulation == 0 or step == len(loader):
+            # Normalize by the number of examples, including a partial last step.
+            for group in optimizer.param_groups:
+                for parameter in group["params"]:
+                    if parameter.grad is not None:
+                        parameter.grad.div_(pending)
+            torch.nn.utils.clip_grad_norm_(
+                [parameter for parameter in model.parameters() if parameter.requires_grad], 1.0
+            )
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            pending = 0
+    return running_loss / len(loader.dataset)
+
+
+def train(args):
+    if args.output_dir.exists() and any(args.output_dir.iterdir()):
+        raise SystemExit("Choose an empty --output-dir for a new training run.")
+    examples = read_split(args.data_dir, "train", args.limit)
+    validation = read_split(args.data_dir, "val", args.limit)
+    model_id = args.model_id or DEFAULT_MODEL
+    model, tokenizer, revision = load_model(model_id, args.revision, args.precision, training=True)
+    train_rows, choice_ids = encode(tokenizer, examples, args.max_tokens)
+    val_rows, val_choices = encode(tokenizer, validation, args.max_tokens)
+    if choice_ids != val_choices:
+        raise ValueError("Answer choice token IDs differ between training and validation.")
+    train_loader = batches(train_rows, tokenizer, args.batch_size, shuffle=True)
+    val_loader = batches(val_rows, tokenizer, args.eval_batch_size)
+    optimizer = torch.optim.AdamW(
+        [parameter for parameter in model.parameters() if parameter.requires_grad],
+        lr=args.learning_rate,
+    )
+    config = {
+        "model_id": model_id,
+        "revision": revision,
+        "precision": args.precision,
+        "seed": args.seed,
+        "max_tokens": args.max_tokens,
+        "epochs": args.epochs,
+        "batch_size": args.batch_size,
+        "eval_batch_size": args.eval_batch_size,
+        "accumulation": args.accumulation,
+        "learning_rate": args.learning_rate,
+        "limit": args.limit,
+    }
+    write_json(args.output_dir / "run.json", config)
+    best_score = -math.inf
+    for epoch in range(1, args.epochs + 1):
+        loss = train_epoch(model, train_loader, choice_ids, optimizer, args.accumulation)
+        result, rows = evaluate(model, val_loader, choice_ids)
+        result.update(epoch=epoch, train_loss=loss)
+        write_json(args.output_dir / f"val-epoch-{epoch}.json", result)
+        print(f"Epoch {epoch}: train loss {loss:.4f}, val micro-F1 {result['micro_f1']:.4f}", flush=True)
+        if result["micro_f1"] > best_score:
+            best_score = result["micro_f1"]
+            checkpoint = f"epoch-{epoch}"
+            model.save_pretrained(args.output_dir / checkpoint)
+            write_json(args.output_dir / "best.json", {"checkpoint": checkpoint, **result})
+            write_json(args.output_dir / "best-val-predictions.json", rows)
+
+
+def run_evaluation(args):
+    adapter = None
+    run = {}
+    if args.run_dir:
+        run = json.loads((args.run_dir / "run.json").read_text(encoding="utf-8"))
+        best = json.loads((args.run_dir / "best.json").read_text(encoding="utf-8"))
+        adapter = args.run_dir / best["checkpoint"]
+        if not (adapter / "adapter_config.json").is_file():
+            raise FileNotFoundError(f"Adapter is missing from {adapter}")
+    model_id = run.get("model_id") or args.model_id or DEFAULT_MODEL
+    revision = run.get("revision") if run else args.revision
+    precision = args.precision or run.get("precision", "4bit")
+    max_tokens = args.max_tokens or run.get("max_tokens", 1024)
+    examples = read_split(args.data_dir, args.split, args.limit)
+    model, tokenizer, revision = load_model(
+        model_id, revision, precision, training=False, adapter=adapter
+    )
+    rows, choice_ids = encode(tokenizer, examples, max_tokens)
+    result, predictions = evaluate(model, batches(rows, tokenizer, args.batch_size), choice_ids)
+    result.update(
+        split=args.split, model_id=model_id, revision=revision, precision=precision,
+        examples=len(rows), limit=args.limit, adapter=str(adapter) if adapter else None,
+    )
+    write_json(args.output, {"metrics": result, "predictions": predictions})
+    print(f"{args.split} micro-F1 {result['micro_f1']:.4f}, macro-F1 {result['macro_f1']:.4f}")
+
+
+def positive_int(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("Must be at least 1.")
+    return number
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    training = commands.add_parser("train", help="Fine-tune on train and select on validation.")
+    evaluation = commands.add_parser("eval", help="Evaluate a frozen model or best adapter.")
+    for command in (training, evaluation):
+        command.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
+        command.add_argument("--precision", choices=("4bit", "full"))
+        command.add_argument("--batch-size", type=positive_int, default=2)
+        command.add_argument("--max-tokens", type=positive_int)
+        command.add_argument("--limit", type=positive_int, help="Read at most this many rows per split for a smoke test.")
+        command.add_argument("--seed", type=int, default=42)
+    training.add_argument("--model-id")
+    training.add_argument("--revision")
+    training.add_argument("--output-dir", type=Path, required=True)
+    training.add_argument("--epochs", type=positive_int, default=4)
+    training.add_argument("--eval-batch-size", type=positive_int, default=4)
+    training.add_argument("--accumulation", type=positive_int, default=8)
+    training.add_argument("--learning-rate", type=float, default=2e-4)
+    source = evaluation.add_mutually_exclusive_group()
+    source.add_argument("--model-id")
+    source.add_argument("--run-dir", type=Path)
+    evaluation.add_argument("--revision")
+    evaluation.add_argument("--split", choices=("val", "test"), required=True)
+    evaluation.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    set_seed(args.seed)
+    if args.command == "train":
+        if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
+            parser.error("--learning-rate must be finite and greater than zero")
+        args.precision = args.precision or "4bit"
+        args.max_tokens = args.max_tokens or 1024
+        train(args)
+    else:
+        if args.run_dir and args.revision:
+            parser.error("--run-dir already determines the model revision")
+        run_evaluation(args)
+
+
+if __name__ == "__main__":
+    main()
