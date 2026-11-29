@@ -50,6 +50,16 @@ python -m decoder_project.run train --epochs 1 --limit 8 --batch-size 1 \
 
 This checks model loading, forward and backward passes, validation, and adapter saving on your GPU. The first eight rows of training and validation are used for speed. Use the full splits for reported scores. If training runs out of GPU memory, start with `--batch-size 1 --eval-batch-size 1` and raise `--accumulation` to 16 to keep the effective batch size. If necessary, use `--model-id Qwen/Qwen3-4B` for both frozen and trained runs and record the model change.
 
+### GPU memory during model loading
+
+The command prints free GPU memory before loading. If the traceback stops at `Loading checkpoint shards`, the model ran out of memory before seeing a batch. Check GPU usage from the same server or job with:
+
+```bash
+nvidia-smi --query-gpu=index,name,memory.used,memory.free --format=csv
+```
+
+On a shared lab server, select a GPU you are allowed to use that has more free memory. For example, if the available GPU is physical index 1, prefix the smoke command with `CUDA_VISIBLE_DEVICES=1`. It appears to PyTorch as `cuda:0` within that process. On a scheduler-managed job, keep its GPU assignment and request another allocation if needed. Reducing batch size and changing accumulation help with training batches after the checkpoint loads. If your allocation consistently has too little free memory for 8B, try Qwen3-4B on a GPU with sufficient free memory and use the same model for both comparisons.
+
 ## 2. Evaluate the frozen model on validation
 
 ```bash

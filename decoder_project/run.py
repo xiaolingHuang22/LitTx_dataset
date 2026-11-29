@@ -35,6 +35,8 @@ def check_nf4(device, dtype):
         )
         bnb.functional.dequantize_4bit(packed, state)
         torch.cuda.synchronize(device)
+    except torch.OutOfMemoryError:
+        raise
     except (ImportError, OSError, RuntimeError, ValueError, NotImplementedError) as exc:
         raise SystemExit(
             f"bitsandbytes NF4 check failed on {device} with PyTorch CUDA "
@@ -50,8 +52,9 @@ def load_model(model_id, revision, precision, training, adapter=None):
     dtype = torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
     device_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU"
     print(f"Using {device} ({device_name}), precision={precision}, dtype={dtype}", flush=True)
-    if precision == "4bit":
-        check_nf4(device, dtype)
+    if device.type == "cuda":
+        free, total = torch.cuda.mem_get_info(device)
+        print(f"GPU memory before loading: {free / 2**30:.2f} / {total / 2**30:.2f} GiB free", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
@@ -66,10 +69,22 @@ def load_model(model_id, revision, precision, training, adapter=None):
             bnb_4bit_use_double_quant=True,
             bnb_4bit_compute_dtype=dtype,
         )
-    model = AutoModelForCausalLM.from_pretrained(model_id, revision=revision, **options)
+    try:
+        if precision == "4bit":
+            check_nf4(device, dtype)
+        model = AutoModelForCausalLM.from_pretrained(model_id, revision=revision, **options)
+        if precision == "full":
+            model.to(device)
+    except torch.OutOfMemoryError as exc:
+        if device.type != "cuda":
+            raise
+        raise SystemExit(
+            f"CUDA ran out of memory while loading {model_id} on {device}, before batching. "
+            "Check GPU usage with nvidia-smi and request a GPU with more free memory. "
+            "Batch size and gradient accumulation do not affect this stage.\n"
+            f"{exc}"
+        ) from None
     resolved_revision = getattr(model.config, "_commit_hash", None) or revision
-    if precision == "full":
-        model.to(device)
     if training:
         if precision == "4bit":
             model = prepare_model_for_kbit_training(model)
