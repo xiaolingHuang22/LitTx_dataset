@@ -14,6 +14,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
 from .data import CHOICES, LABELS, OPTIONS, SYSTEM, metrics, read_split
 
+CONDITIONAL_INDEX = LABELS.index("conditional_treatment")
 DEFAULT_MODEL = "Qwen/Qwen3-8B"
 DEFAULT_DATA = Path(__file__).resolve().parents[1] / "dataset"
 
@@ -175,19 +176,31 @@ def evaluate(model, loader, choice_ids):
     return result, rows
 
 
-def train_epoch(model, loader, choice_ids, optimizer, accumulation):
+def train_epoch(model, loader, choice_ids, optimizer, accumulation, conditional_weight=1.0):
     model.train()
     optimizer.zero_grad(set_to_none=True)
     running_loss = 0.0
-    pending = 0
+    pending = 0.0
+    total_weight = 0.0
+    class_weights = None
+    if conditional_weight != 1.0:
+        class_weights = torch.ones(len(LABELS), device=model.device)
+        class_weights[CONDITIONAL_INDEX] = conditional_weight
     for step, (inputs, labels, _) in enumerate(loader, 1):
         logits = choice_logits(model, inputs.to(model.device), choice_ids)
-        loss = F.cross_entropy(logits, labels.to(model.device), reduction="sum")
+        loss = F.cross_entropy(
+            logits, labels.to(model.device), weight=class_weights, reduction="sum"
+        )
         loss.backward()
-        pending += len(labels)
+        batch_weight = len(labels)
+        if class_weights is not None:
+            conditional_count = (labels == CONDITIONAL_INDEX).sum().item()
+            batch_weight = len(labels) - conditional_count + conditional_weight * conditional_count
+        pending += batch_weight
+        total_weight += batch_weight
         running_loss += float(loss.detach())
         if step % accumulation == 0 or step == len(loader):
-            # Normalize by the number of examples, including a partial last step.
+            # Normalize by the total example weight, including a partial last step.
             for group in optimizer.param_groups:
                 for parameter in group["params"]:
                     if parameter.grad is not None:
@@ -197,11 +210,11 @@ def train_epoch(model, loader, choice_ids, optimizer, accumulation):
             )
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
-            pending = 0
-    return running_loss / len(loader.dataset)
+            pending = 0.0
+    return running_loss / total_weight
 
 
-def save_loss_history(output_dir, history):
+def save_loss_history(output_dir, history, conditional_weight):
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
     from matplotlib.ticker import MaxNLocator
@@ -215,7 +228,8 @@ def save_loss_history(output_dir, history):
     figure = Figure(figsize=(7, 4), layout="constrained")
     FigureCanvasAgg(figure)
     ax = figure.subplots()
-    ax.plot(epochs, train_losses, marker="o", label="Training")
+    train_label = "Training (weighted)" if conditional_weight != 1.0 else "Training"
+    ax.plot(epochs, train_losses, marker="o", label=train_label)
     ax.plot(epochs, val_losses, marker="o", label="Validation")
     ax.set(xlabel="Epoch", ylabel="Mean cross-entropy")
     ax.xaxis.set_major_locator(MaxNLocator(integer=True))
@@ -251,18 +265,22 @@ def train(args):
         "eval_batch_size": args.eval_batch_size,
         "accumulation": args.accumulation,
         "learning_rate": args.learning_rate,
+        "conditional_loss_weight": args.conditional_loss_weight,
         "limit": args.limit,
     }
     write_json(args.output_dir / "run.json", config)
     best_score = -math.inf
     history = []
     for epoch in range(1, args.epochs + 1):
-        loss = train_epoch(model, train_loader, choice_ids, optimizer, args.accumulation)
+        loss = train_epoch(
+            model, train_loader, choice_ids, optimizer, args.accumulation,
+            conditional_weight=args.conditional_loss_weight,
+        )
         result, rows = evaluate(model, val_loader, choice_ids)
         result.update(epoch=epoch, train_loss=loss)
         write_json(args.output_dir / f"val-epoch-{epoch}.json", result)
         history.append((epoch, loss, result["loss"]))
-        save_loss_history(args.output_dir, history)
+        save_loss_history(args.output_dir, history, args.conditional_loss_weight)
         print(
             f"Epoch {epoch}: train loss {loss:.4f}, val loss {result['loss']:.4f}, "
             f"val micro-F1 {result['micro_f1']:.4f}",
@@ -303,6 +321,45 @@ def run_evaluation(args):
     print(f"{args.split} micro-F1 {result['micro_f1']:.4f}, macro-F1 {result['macro_f1']:.4f}")
 
 
+def rescore_predictions(args):
+    if args.input.resolve() == args.output.resolve():
+        raise SystemExit("Use a separate --output path to preserve the original evaluation.")
+    evaluation = json.loads(args.input.read_text(encoding="utf-8"))
+    conditional_label = LABELS[CONDITIONAL_INDEX]
+    rows = []
+    for row in evaluation["predictions"]:
+        probabilities = row["probabilities"]
+        prediction = max(
+            LABELS,
+            key=lambda label: probabilities[label] * (
+                args.conditional_score_multiplier if label == conditional_label else 1.0
+            ),
+        )
+        rows.append({**row, "prediction": prediction})
+    result = {
+        **evaluation["metrics"],
+        **metrics(
+            [LABELS.index(row["gold"]) for row in rows],
+            [LABELS.index(row["prediction"]) for row in rows],
+        ),
+        "conditional_score_multiplier": args.conditional_score_multiplier,
+        "source_evaluation": str(args.input),
+    }
+    write_json(args.output, {"metrics": result, "predictions": rows})
+    print(
+        f"{result['split']} micro-F1 {result['micro_f1']:.4f}, "
+        f"macro-F1 {result['macro_f1']:.4f}, "
+        f"Conditional Treatment recall {result['per_class'][conditional_label]['recall']:.4f}"
+    )
+
+
+def positive_float(value):
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("Must be finite and greater than zero.")
+    return number
+
+
 def positive_int(value):
     number = int(value)
     if number < 1:
@@ -329,13 +386,24 @@ def main():
     training.add_argument("--eval-batch-size", type=positive_int, default=4)
     training.add_argument("--accumulation", type=positive_int, default=8)
     training.add_argument("--learning-rate", type=float, default=2e-4)
+    training.add_argument(
+        "--conditional-loss-weight", type=positive_float, default=1.0,
+        help="Training cross-entropy weight for Conditional Treatment examples.",
+    )
     source = evaluation.add_mutually_exclusive_group()
     source.add_argument("--model-id")
     source.add_argument("--run-dir", type=Path)
     evaluation.add_argument("--revision")
     evaluation.add_argument("--split", choices=("val", "test"), required=True)
     evaluation.add_argument("--output", type=Path, required=True)
+    rescoring = commands.add_parser("rescore", help="Apply a class score multiplier to saved evaluation JSON.")
+    rescoring.add_argument("--input", type=Path, required=True)
+    rescoring.add_argument("--output", type=Path, required=True)
+    rescoring.add_argument("--conditional-score-multiplier", type=positive_float, required=True)
     args = parser.parse_args()
+    if args.command == "rescore":
+        rescore_predictions(args)
+        return
     set_seed(args.seed)
     if args.command == "train":
         if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:

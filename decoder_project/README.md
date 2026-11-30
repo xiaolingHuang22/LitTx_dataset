@@ -149,6 +149,49 @@ littx_python -m decoder_project.run eval --run-dir runs/qwen3-lora --split test 
 
 If you used a different base model or revision, pass the same `--model-id` or `--revision` to the frozen test command. A model evaluated with a local path also needs that path for the frozen command.
 
+## Follow-up experiments for Conditional Treatment
+
+Run each experiment separately to measure its contribution. Keep the original unweighted, unadjusted test result as the primary comparison. Use validation to compare candidates, then record any test result as a follow-up with the settings fixed.
+
+### 1. Adjust the decision rule without retraining
+
+Start with the JSON from standalone evaluation of the original adapter, such as `runs/qwen3-lora-val.json`. Score the same validation examples with a 4× multiplier:
+
+```bash
+littx_python -m decoder_project.run rescore --input runs/qwen3-lora-val.json \
+  --conditional-score-multiplier 4 --output runs/qwen3-lora-val-score4.json
+```
+
+The command multiplies only the Conditional Treatment probability when choosing the prediction. This is equivalent to adding `log(4)` to its logit before the argmax. It recomputes the confusion matrix and F1 from the new predictions. The JSON retains the original model probabilities and cross-entropy, and records the multiplier and input file. Use 1 to reproduce the original decision rule or 2 to try the smaller validation adjustment. Rescoring only reads JSON and needs no model, GPU, or decrypted data. In an environment with the project dependencies, you can run it with `python` in place of `littx_python` to avoid the GPU allocation.
+
+Once you have fixed the multiplier using validation, apply it once to the original test evaluation JSON:
+
+```bash
+littx_python -m decoder_project.run rescore --input runs/qwen3-lora-test.json \
+  --conditional-score-multiplier 4 --output runs/qwen3-lora-test-score4.json
+```
+
+### 2. Weight Conditional Treatment examples during training
+
+Use the same base model, revision, precision, seed, split, and training settings as the original run. If your original run used a specific model revision, pass it with `--revision`. With the defaults used in this guide, run:
+
+```bash
+littx_python -m decoder_project.run train --seed 42 --conditional-loss-weight 2 \
+  --output-dir runs/qwen3-lora-conditional-weight2
+
+littx_python -m decoder_project.run eval --run-dir runs/qwen3-lora-conditional-weight2 \
+  --split val --output runs/qwen3-lora-conditional-weight2-val.json
+```
+
+Each Conditional Treatment example contributes twice the weight to training cross-entropy. Each other example has weight 1. The run records the chosen weight in `run.json` and logs weighted training loss alongside unweighted validation loss. The best checkpoint is still selected by validation micro-F1 with the original argmax. Compare per-class precision and recall, especially for Conditional Treatment, alongside aggregate F1.
+
+If you carry this run forward after validation, test it with the original decision rule so the result isolates the training change:
+
+```bash
+littx_python -m decoder_project.run eval --run-dir runs/qwen3-lora-conditional-weight2 \
+  --split test --output runs/qwen3-lora-conditional-weight2-test.json
+```
+
 ## Compare results
 
 Each evaluation JSON contains the aggregate and per-class metrics, confusion matrix (gold rows, predicted columns), and one prediction with the four choice probabilities per LitTx ID. Scores are fractions. Multiply by 100 for comparison with the paper.
