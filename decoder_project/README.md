@@ -192,6 +192,30 @@ littx_python -m decoder_project.run eval --run-dir runs/qwen3-lora-conditional-w
   --split test --output runs/qwen3-lora-conditional-weight2-test.json
 ```
 
+### Observed results and a smaller training weight
+
+Both Qwen3-8B runs used 4-bit QLoRA and selected epoch 3 by validation micro-F1. Test scores are on the 0–100 scale.
+
+| Training loss | Micro-F1 | Macro-F1 | Conditional precision | Conditional recall | Conditional F1 |
+|---|---:|---:|---:|---:|---:|
+| Unweighted | 70.02 | 68.03 | 78.38 | 40.85 | 53.70 |
+| Conditional weight 2 | 68.67 | 67.46 | 56.25 | 76.06 | 64.67 |
+
+Weight 2 increased correct Conditional Treatment predictions from 29 to 54 out of 71. It also increased false positives for that class from 8 to 42, including 26 gold Treats examples compared with 2 before weighting. Keep the unweighted adapter as the main result for aggregate F1. Report weight 2 as a higher-recall follow-up. The table covers the training-weight experiment. Decision-rule rescoring is a separate experiment.
+
+If you have time for another training run, try **weight 1.5** as a smaller adjustment. Use the same seed, model revision, precision, and checkpoint selection rule. Compare the reloaded adapter against the original unweighted validation run using the same evaluation batch size and the original argmax.
+
+```bash
+littx_python -m decoder_project.run train --seed 42 --conditional-loss-weight 1.5 \
+  --revision b968826d9c46dd6066d109eabc6255188de91218 \
+  --output-dir runs/qwen3-lora-conditional-weight1p5
+
+littx_python -m decoder_project.run eval --run-dir runs/qwen3-lora-conditional-weight1p5 \
+  --split val --output runs/qwen3-lora-conditional-weight1p5-val.json
+```
+
+Carry the candidate forward only if Conditional Treatment F1 improves without lowering validation micro-F1 relative to the unweighted run. The test split has already been inspected, so record any further test score as exploratory and keep the original headline comparison.
+
 ## Compare results
 
 Each evaluation JSON contains the aggregate and per-class metrics, confusion matrix (gold rows, predicted columns), and one prediction with the four choice probabilities per LitTx ID. Scores are fractions. Multiply by 100 for comparison with the paper.
