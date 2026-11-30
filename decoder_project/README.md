@@ -9,41 +9,55 @@ This experiment uses the annotated therapy and condition spans to predict one re
 - Apply LoRA to the frozen model’s linear projection layers. The default uses NF4 4-bit weights with double quantization, LoRA rank 16, alpha 32, and dropout 0.05. Train with cross-entropy over the four choice logits from the final prompt position. This supervises the answer choice only. Defaults are four epochs, AdamW at `2e-4`, and a batch of two with eight gradient accumulation steps.
 - Train on the official 705 training rows and evaluate on all 280 validation rows after each epoch. Keep the checkpoint with the highest validation micro-F1. Ties keep the earlier epoch. Use the official 422 test rows for the final comparison after fixing the model and settings.
 
-## Set up on Cheaha with Conda
+## Set up on Cheaha with Singularity
 
-From the repository root, use a writable Conda environment with Python 3.12. If `littx` already uses Python 3.12, reuse it. Otherwise, create a separate environment so the original stays available.
+Run from the root of the LitTx checkout. Use the PyTorch CUDA 12.4 **devel** image that passed the smoke test on Cheaha’s A100. The image supplies a newer glibc for bitsandbytes and includes GCC for the NF4 startup check. Use the Python environment inside the container.
 
-```bash
-# For a fresh environment only
-conda create -n littx-cheaha python=3.12 pip
-conda activate littx-cheaha
-# Or run "conda activate littx" to use your existing Python 3.12 environment.
-python -c 'import os,sys,sysconfig; p=sysconfig.get_path("purelib"); print(sys.executable,sys.version,p); assert sys.prefix == os.environ.get("CONDA_PREFIX") and os.access(p,os.W_OK)'
-python -m pip --version
-uname -m
-```
+### One-time setup
 
-If pip says it is defaulting to a user installation, resolve the environment path or permissions before installing. That message and the wheel lookup failure are separate clues. Wheel selection also depends on the Python version, architecture, platform tags, and access to the package index.
-
-For an x86-64 Cheaha node, try the published PyTorch 2.6.0 CUDA 12.4 wheel from the official index. It uses a Linux x86-64 wheel tag for Python 3.12. Use a driver that supports this CUDA build and verify CUDA inside the GPU allocation.
+If you already completed the Singularity smoke test, reuse your image, virtual environment, and cache and continue to **Run inside a Slurm GPU allocation**. For a new setup, run these commands on a network-enabled Cheaha node. If necessary, use `module spider singularity` to find the module for your session. Choose a directory on shared storage with room for the image and model cache.
 
 ```bash
-python -m pip install torch==2.6.0+cu124 --index-url https://download.pytorch.org/whl/cu124
-python -m pip install -r decoder_project/requirements.txt
-python -m pip check
-(cd dataset && python decrypt.py)
+export LITTX_CONTAINER_DIR="$HOME/littx-container"
+mkdir -p "$LITTX_CONTAINER_DIR/hf-cache"
+
+singularity pull "$LITTX_CONTAINER_DIR/pytorch-cu124-devel.sif" \
+  docker://pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel
+
+singularity exec --cleanenv \
+  --bind "$LITTX_CONTAINER_DIR:/littx-env,$PWD:/project" \
+  --pwd /project "$LITTX_CONTAINER_DIR/pytorch-cu124-devel.sif" bash -ec '
+    getconf GNU_LIBC_VERSION
+    /usr/bin/gcc --version
+    python -m venv --system-site-packages /littx-env/venv-devel
+    /littx-env/venv-devel/bin/python -m pip install -r decoder_project/requirements.txt
+    /littx-env/venv-devel/bin/python -m pip check
+    cd dataset
+    /littx-env/venv-devel/bin/python decrypt.py
+  '
 ```
 
-If the install still reports no matching distribution, check `python -m pip debug --verbose` for supported wheel tags and check whether the PyTorch index is reachable. If downloads are unavailable on the compute node, install into the same shared Conda environment from a Cheaha node that can reach the index, then activate it again inside your GPU allocation.
+### Run inside a Slurm GPU allocation
+
+From the checkout root, define `littx_python` in each new shell or Slurm job script. Use the same shared directory as in setup.
 
 ```bash
-nvidia-smi
-python -c 'import torch; print(torch.__version__, torch.version.cuda); assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0))'
+export LITTX_CONTAINER_DIR="$HOME/littx-container"
+
+littx_python() {
+  singularity exec --cleanenv --nv \
+    --env "HF_HOME=/littx-env/hf-cache,CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:?Run inside your Slurm GPU allocation},CC=/usr/bin/gcc" \
+    --bind "$LITTX_CONTAINER_DIR:/littx-env,$PWD:/project" \
+    --pwd /project "$LITTX_CONTAINER_DIR/pytorch-cu124-devel.sif" \
+    /littx-env/venv-devel/bin/python "$@"
+}
+
+littx_python -c 'import torch; assert torch.cuda.is_available(); print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))'
 ```
 
-Keep Slurm’s GPU assignment. The 4 CPUs and 8 GB per CPU give 32 GB of host RAM. GPU memory depends on the assigned card and appears in `nvidia-smi`. Put the Hugging Face cache in writable scratch if your home quota is small, and keep the run directory on persistent storage. Conda setup and model downloads can be done before the timed GPU session if you have access to the same filesystem and a network-enabled node.
+Use `littx_python` for the smoke test, training, and evaluation commands below. The function passes Slurm’s GPU selection through to the container, and outputs under `runs/` are written to the host checkout. If the compute node has no network access, populate the shared Hugging Face cache in advance. For a local snapshot, pass its container path under `/littx-env` or `/project` with `--model-id`.
 
-Run the eight-example smoke test below first. Use its timing and the time remaining in the six-hour allocation to decide whether to start the full run or request another job. Training saves the best adapter after each improving epoch. A new training command starts fresh, while evaluation can reuse an adapter saved in a prior allocation through `--run-dir`.
+Four CPUs with 8 GB per CPU provide 32 GB of host RAM. Check GPU memory separately with `nvidia-smi`. Use your smoke-test timing and remaining wall time to plan full training. Training saves the best adapter after each improving epoch. A fresh training command starts a new run, and evaluation can load the saved adapter in a later allocation.
 
 ## Alternative setup for a lab server
 
@@ -77,14 +91,16 @@ The existing decrypt script reads the supplied encrypted splits and writes `data
 
 The model is public. By default the first run downloads it from Hugging Face. Set `HF_HOME` to a writable scratch location with space for the full downloaded weights if your home directory has a quota. For an offline compute node, pre-download a model snapshot and pass its local directory via `--model-id`. Keep that directory accessible when reloading an adapter. An optional `--revision` pins a Hugging Face commit. Use the same revision for the frozen and fine-tuned experiments.
 
+For the lab-server environment, define `littx_python() { python "$@"; }` after activating the virtual environment.
+
 ## 1. Run a smoke test
 
 ```bash
-python -m decoder_project.run train --epochs 1 --limit 8 --batch-size 1 \
-  --eval-batch-size 1 --output-dir runs/qwen3-smoke
+littx_python -m decoder_project.run train --epochs 1 --limit 8 --batch-size 1 \
+  --eval-batch-size 1 --output-dir runs/qwen3-cheaha-smoke
 ```
 
-This checks model loading, forward and backward passes, validation, and adapter saving on your GPU. The first eight rows of training and validation are used for speed. Use the full splits for reported scores. If training runs out of GPU memory, start with `--batch-size 1 --eval-batch-size 1` and raise `--accumulation` to 16 to keep the effective batch size. If necessary, use `--model-id Qwen/Qwen3-4B` for both frozen and trained runs and record the model change.
+Skip this step if your smoke test already passed. Use a fresh output directory if you repeat it. This checks model loading, forward and backward passes, validation, and adapter saving on your GPU. The first eight rows of training and validation are used for speed. Use the full splits for reported scores. If training runs out of GPU memory, start with `--batch-size 1 --eval-batch-size 1` and raise `--accumulation` to 16 to keep the effective batch size. If necessary, use `--model-id Qwen/Qwen3-4B` for both frozen and trained runs and record the model change.
 
 ### GPU memory during model loading
 
@@ -99,7 +115,7 @@ On a shared lab server, select a GPU you are allowed to use that has more free m
 ## 2. Evaluate the frozen model on validation
 
 ```bash
-python -m decoder_project.run eval --split val --output runs/qwen3-frozen-val.json
+littx_python -m decoder_project.run eval --split val --output runs/qwen3-frozen-val.json
 ```
 
 Add `--batch-size 1` if GPU memory is limited.
@@ -107,7 +123,7 @@ Add `--batch-size 1` if GPU memory is limited.
 ## 3. Fine-tune and select the checkpoint
 
 ```bash
-python -m decoder_project.run train --seed 42 --output-dir runs/qwen3-lora
+littx_python -m decoder_project.run train --seed 42 --output-dir runs/qwen3-lora
 ```
 
 The run folder contains `run.json` with the training settings and resolved model revision when available, validation metrics for each epoch, the saved adapters from improving epochs, and `best.json` identifying the selected adapter. `best-val-predictions.json` contains predictions from that epoch. After each completed epoch, the command prints mean training and validation cross-entropy, writes both to `loss.csv`, and updates the headless `loss.png` plot. A one-epoch smoke test shows one point per split. Use a new output directory for each experiment. If you use `--revision` for reproducibility, pass the same value to the frozen runs.
@@ -115,7 +131,7 @@ The run folder contains `run.json` with the training settings and resolved model
 ## 4. Re-evaluate the selected adapter on validation
 
 ```bash
-python -m decoder_project.run eval --run-dir runs/qwen3-lora --split val \
+littx_python -m decoder_project.run eval --run-dir runs/qwen3-lora --split val \
   --output runs/qwen3-lora-val.json
 ```
 
@@ -126,8 +142,8 @@ python -m decoder_project.run eval --run-dir runs/qwen3-lora --split val \
 After finalizing the settings on validation, run both test comparisons.
 
 ```bash
-python -m decoder_project.run eval --split test --output runs/qwen3-frozen-test.json
-python -m decoder_project.run eval --run-dir runs/qwen3-lora --split test \
+littx_python -m decoder_project.run eval --split test --output runs/qwen3-frozen-test.json
+littx_python -m decoder_project.run eval --run-dir runs/qwen3-lora --split test \
   --output runs/qwen3-lora-test.json
 ```
 
