@@ -126,7 +126,7 @@ Add `--batch-size 1` if GPU memory is limited.
 littx_python -m decoder_project.run train --seed 42 --output-dir runs/qwen3-lora
 ```
 
-The run folder contains `run.json` with the training settings and resolved model revision when available, validation metrics for each epoch, the saved adapters from improving epochs, and `best.json` identifying the selected adapter. `best-val-predictions.json` contains predictions from that epoch. After each completed epoch, the command prints mean training and validation cross-entropy, writes both to `loss.csv`, and updates the headless `loss.png` plot. A one-epoch smoke test shows one point per split. Use a new output directory for each experiment. If you use `--revision` for reproducibility, pass the same value to the frozen runs.
+The run folder contains `run.json` with the training settings and resolved model revision when available, validation metrics for each epoch, the saved adapters from improving epochs, and `best.json` identifying the selected adapter. `best-val-predictions.json` contains predictions from that epoch. After each completed epoch, the command prints the mean training loss and ordinary validation cross-entropy, writes both to `loss.csv`, and updates the headless `loss.png` plot. A one-epoch smoke test shows one point per split. Use a new output directory for each experiment. If you use `--revision` for reproducibility, pass the same value to the frozen runs.
 
 ## 4. Re-evaluate the selected adapter on validation
 
@@ -194,16 +194,17 @@ littx_python -m decoder_project.run eval --run-dir runs/qwen3-lora-conditional-w
 
 ### Observed results and a smaller training weight
 
-Both Qwen3-8B runs used 4-bit QLoRA and selected epoch 3 by validation micro-F1. Test scores are on the 0–100 scale.
+All three Qwen3-8B runs used 4-bit QLoRA and selected epoch 3 by validation micro-F1. Test scores are on the 0–100 scale.
 
 | Training loss | Micro-F1 | Macro-F1 | Conditional precision | Conditional recall | Conditional F1 |
 |---|---:|---:|---:|---:|---:|
 | Unweighted | 70.02 | 68.03 | 78.38 | 40.85 | 53.70 |
+| Conditional weight 1.5 | 67.53 | 68.84 | 57.50 | 64.79 | 60.93 |
 | Conditional weight 2 | 68.67 | 67.46 | 56.25 | 76.06 | 64.67 |
 
 Weight 2 increased correct Conditional Treatment predictions from 29 to 54 out of 71. It also increased false positives for that class from 8 to 42, including 26 gold Treats examples compared with 2 before weighting. Keep the unweighted adapter as the main result for aggregate F1. Report weight 2 as a higher-recall follow-up. The table covers the training-weight experiment. Decision-rule rescoring is a separate experiment.
 
-If you have time for another training run, try **weight 1.5** as a smaller adjustment. Use the same seed, model revision, precision, and checkpoint selection rule. Compare the reloaded adapter against the original unweighted validation run using the same evaluation batch size and the original argmax.
+To reproduce **weight 1.5**, run the commands below. Use the same seed, model revision, precision, and checkpoint selection rule. Compare the reloaded adapter against the original unweighted validation run using the same evaluation batch size and the original argmax.
 
 ```bash
 littx_python -m decoder_project.run train --seed 42 --conditional-loss-weight 1.5 \
@@ -215,6 +216,51 @@ littx_python -m decoder_project.run eval --run-dir runs/qwen3-lora-conditional-w
 ```
 
 Carry the candidate forward only if Conditional Treatment F1 improves without lowering validation micro-F1 relative to the unweighted run. The test split has already been inspected, so record any further test score as exploratory and keep the original headline comparison.
+
+## Compare training objectives on Cheaha
+
+Use the same Qwen3-8B revision, 4-bit precision, train/validation split, seed, optimizer settings, and four-epoch budget. The three new objectives are alternatives to class-weighted cross-entropy. Pass one objective flag per run. Validation still uses ordinary cross-entropy and the original argmax. Checkpoints are still selected by validation micro-F1.
+
+| Experiment | Hypothesis | Training objective |
+|---|---|---|
+| Label smoothing | Softer targets may reduce overconfident mistakes late in training. | Mix the gold target with a uniform distribution over all four choices at strength 0.1. |
+| Focal loss | Reducing the contribution of easy examples may help hard distinctions such as Treats versus Conditional Treatment. | Multiply each example's cross-entropy by `(1 - p_gold)^gamma` with gamma 1 and all class weights equal. |
+| Balanced Softmax | A correction based on class frequency may address imbalance without weighting individual examples. | Add `log(train_class_count + 1)` to each class logit in training cross-entropy. The counts come from the training split, and the extra count keeps the correction defined for limited smoke runs. |
+
+The objectives follow [label smoothing](https://arxiv.org/abs/1512.00567), [focal loss](https://arxiv.org/abs/1708.02002), and [Balanced Softmax](https://arxiv.org/abs/2007.10740).
+
+Run this from the checkout root after defining `littx_python`. Use a fresh output directory per run. Execute the experiment calls one at a time, starting with label smoothing, and check remaining wall time before launching the next run. The function trains and reloads the best adapter for standalone validation in each run.
+
+```bash
+run_loss_experiment() {
+  local name="$1" seed="$2"
+  shift 2
+  local run_dir="runs/qwen3-${name}-seed${seed}"
+  littx_python -m decoder_project.run train \
+    --seed "$seed" --model-id Qwen/Qwen3-8B \
+    --revision b968826d9c46dd6066d109eabc6255188de91218 \
+    --precision 4bit --epochs 4 --learning-rate 2e-4 \
+    --batch-size 2 --eval-batch-size 4 --accumulation 8 \
+    --output-dir "$run_dir" "$@" || return
+  littx_python -m decoder_project.run eval --run-dir "$run_dir" \
+    --split val --batch-size 2 --output "${run_dir}-val.json"
+}
+
+run_loss_experiment smooth 42 --label-smoothing 0.1
+run_loss_experiment focal 42 --focal-gamma 1
+run_loss_experiment balanced 42 --balanced-softmax
+```
+
+Use the existing unweighted and weighted runs as seed-42 controls when their recorded settings match. For a second-seed check, run the unweighted control and the candidate selected on seed-42 validation at seed 43. For example, if label smoothing is selected:
+
+```bash
+run_loss_experiment ce 43
+run_loss_experiment smooth 43 --label-smoothing 0.1
+```
+
+Compare reloaded validation micro-F1 first. Track macro-F1, Conditional Treatment precision and recall, and per-class support. Compare **validation** curves across objectives because the meaning and scale of training loss differ. Each new evaluation also records multiclass Brier score (the mean sum of squared probability errors across all four choices) and top-label expected calibration error (ECE, using 10 equal-width confidence bins) under `metrics.model_calibration`. Lower values indicate smaller probability errors or confidence gaps. ECE is sensitive to binning and to the small validation set, so read it alongside validation cross-entropy, Brier score, and F1. Re-evaluate the original adapter with the updated code if its saved JSON predates these diagnostics.
+
+Record both seeds if you run the replication, including runs that do not improve. For additional test evaluation, fix the objective and settings on validation first, then use the standard held-out test command with the chosen run directory. Label new test comparisons exploratory because the official test set has already been inspected.
 
 ## Compare results
 

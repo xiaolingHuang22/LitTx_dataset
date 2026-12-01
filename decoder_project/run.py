@@ -173,10 +173,48 @@ def evaluate(model, loader, choice_ids):
         [LABELS.index(row["prediction"]) for row in rows],
     )
     result["loss"] = loss_sum / len(rows)
+    result["model_calibration"] = calibration_metrics(rows)
     return result, rows
 
 
-def train_epoch(model, loader, choice_ids, optimizer, accumulation, conditional_weight=1.0):
+def calibration_metrics(rows):
+    probabilities = torch.tensor([
+        [row["probabilities"][label] for label in LABELS] for row in rows
+    ])
+    gold = torch.tensor([LABELS.index(row["gold"]) for row in rows])
+    targets = F.one_hot(gold, num_classes=len(LABELS))
+    brier = (probabilities - targets).square().sum(dim=1).mean().item()
+
+    confidence, predicted = probabilities.max(dim=1)
+    num_bins = 10
+    bins = (confidence * num_bins).long().clamp(max=num_bins - 1)
+    # Each bin contributes its size times the absolute accuracy-confidence gap.
+    gaps = torch.zeros(num_bins)
+    gaps.scatter_add_(0, bins, (predicted == gold).float() - confidence)
+    return {
+        "brier_score": brier,
+        "top_label_ece": gaps.abs().sum().item() / len(rows),
+        "ece_bins": num_bins,
+    }
+
+
+def training_loss(logits, labels, class_weights, label_smoothing, focal_gamma, log_class_prior):
+    if log_class_prior is not None:
+        logits = logits + log_class_prior
+    if focal_gamma is not None:
+        per_example = F.cross_entropy(logits, labels, reduction="none")
+        # -expm1(-CE) gives 1 - p_gold, even when p_gold is close to 1.
+        difficulty = (-torch.expm1(-per_example)).clamp_min(torch.finfo(logits.dtype).tiny)
+        return (difficulty.pow(focal_gamma) * per_example).sum()
+    return F.cross_entropy(
+        logits, labels, weight=class_weights, reduction="sum", label_smoothing=label_smoothing
+    )
+
+
+def train_epoch(
+    model, loader, choice_ids, optimizer, accumulation, conditional_weight=1.0, *,
+    label_smoothing=0.0, focal_gamma=None, log_class_prior=None,
+):
     model.train()
     optimizer.zero_grad(set_to_none=True)
     running_loss = 0.0
@@ -188,8 +226,9 @@ def train_epoch(model, loader, choice_ids, optimizer, accumulation, conditional_
         class_weights[CONDITIONAL_INDEX] = conditional_weight
     for step, (inputs, labels, _) in enumerate(loader, 1):
         logits = choice_logits(model, inputs.to(model.device), choice_ids)
-        loss = F.cross_entropy(
-            logits, labels.to(model.device), weight=class_weights, reduction="sum"
+        loss = training_loss(
+            logits, labels.to(model.device), class_weights, label_smoothing,
+            focal_gamma, log_class_prior,
         )
         loss.backward()
         batch_weight = len(labels)
@@ -214,7 +253,7 @@ def train_epoch(model, loader, choice_ids, optimizer, accumulation, conditional_
     return running_loss / total_weight
 
 
-def save_loss_history(output_dir, history, conditional_weight):
+def save_loss_history(output_dir, history, objective):
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
     from matplotlib.ticker import MaxNLocator
@@ -228,10 +267,9 @@ def save_loss_history(output_dir, history, conditional_weight):
     figure = Figure(figsize=(7, 4), layout="constrained")
     FigureCanvasAgg(figure)
     ax = figure.subplots()
-    train_label = "Training (weighted)" if conditional_weight != 1.0 else "Training"
-    ax.plot(epochs, train_losses, marker="o", label=train_label)
-    ax.plot(epochs, val_losses, marker="o", label="Validation")
-    ax.set(xlabel="Epoch", ylabel="Mean cross-entropy")
+    ax.plot(epochs, train_losses, marker="o", label=f"Training ({objective})")
+    ax.plot(epochs, val_losses, marker="o", label="Validation (cross-entropy)")
+    ax.set(xlabel="Epoch", ylabel="Mean loss")
     ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     ax.legend()
     figure.savefig(output_dir / "loss.png", dpi=150)
@@ -254,6 +292,23 @@ def train(args):
         [parameter for parameter in model.parameters() if parameter.requires_grad],
         lr=args.learning_rate,
     )
+    objective = "cross-entropy"
+    log_class_prior = None
+    prior_counts = None
+    if args.balanced_softmax:
+        objective = "balanced softmax"
+        labels = torch.tensor([example["label"] for example in examples])
+        counts = torch.bincount(labels, minlength=len(LABELS))
+        prior_counts = dict(zip(LABELS, counts.tolist()))
+        # Add one count per class so a limited smoke subset can omit a label.
+        log_class_prior = (counts.to(device=model.device, dtype=torch.float32) + 1).log()
+    elif args.focal_gamma is not None:
+        objective = "focal"
+    elif args.label_smoothing:
+        objective = "smoothed cross-entropy"
+    elif args.conditional_loss_weight != 1.0:
+        objective = "weighted cross-entropy"
+
     config = {
         "model_id": model_id,
         "revision": revision,
@@ -265,7 +320,11 @@ def train(args):
         "eval_batch_size": args.eval_batch_size,
         "accumulation": args.accumulation,
         "learning_rate": args.learning_rate,
+        "training_objective": objective,
         "conditional_loss_weight": args.conditional_loss_weight,
+        "label_smoothing": args.label_smoothing,
+        "focal_gamma": args.focal_gamma,
+        "balanced_softmax_train_counts": prior_counts,
         "limit": args.limit,
     }
     write_json(args.output_dir / "run.json", config)
@@ -275,12 +334,15 @@ def train(args):
         loss = train_epoch(
             model, train_loader, choice_ids, optimizer, args.accumulation,
             conditional_weight=args.conditional_loss_weight,
+            label_smoothing=args.label_smoothing,
+            focal_gamma=args.focal_gamma,
+            log_class_prior=log_class_prior,
         )
         result, rows = evaluate(model, val_loader, choice_ids)
         result.update(epoch=epoch, train_loss=loss)
         write_json(args.output_dir / f"val-epoch-{epoch}.json", result)
         history.append((epoch, loss, result["loss"]))
-        save_loss_history(args.output_dir, history, args.conditional_loss_weight)
+        save_loss_history(args.output_dir, history, objective)
         print(
             f"Epoch {epoch}: train loss {loss:.4f}, val loss {result['loss']:.4f}, "
             f"val micro-F1 {result['micro_f1']:.4f}",
@@ -317,6 +379,8 @@ def run_evaluation(args):
         split=args.split, model_id=model_id, revision=revision, precision=precision,
         examples=len(rows), limit=args.limit, adapter=str(adapter) if adapter else None,
     )
+    if "training_objective" in run:
+        result["training_objective"] = run["training_objective"]
     write_json(args.output, {"metrics": result, "predictions": predictions})
     print(f"{args.split} micro-F1 {result['micro_f1']:.4f}, macro-F1 {result['macro_f1']:.4f}")
 
@@ -386,9 +450,22 @@ def main():
     training.add_argument("--eval-batch-size", type=positive_int, default=4)
     training.add_argument("--accumulation", type=positive_int, default=8)
     training.add_argument("--learning-rate", type=float, default=2e-4)
-    training.add_argument(
+    objective = training.add_mutually_exclusive_group()
+    objective.add_argument(
         "--conditional-loss-weight", type=positive_float, default=1.0,
         help="Training cross-entropy weight for Conditional Treatment examples.",
+    )
+    objective.add_argument(
+        "--label-smoothing", type=float, default=0.0,
+        help="Uniform-target mixture in training cross-entropy, from 0 to less than 1.",
+    )
+    objective.add_argument(
+        "--focal-gamma", type=float,
+        help="Focal loss exponent (nonnegative). Use 1 for the first comparison.",
+    )
+    objective.add_argument(
+        "--balanced-softmax", action="store_true",
+        help="Add log smoothed class counts to logits during training only.",
     )
     source = evaluation.add_mutually_exclusive_group()
     source.add_argument("--model-id")
@@ -408,6 +485,12 @@ def main():
     if args.command == "train":
         if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
             parser.error("--learning-rate must be finite and greater than zero")
+        if not 0 <= args.label_smoothing < 1:
+            parser.error("--label-smoothing must be at least zero and less than one")
+        if args.focal_gamma is not None and (
+            not math.isfinite(args.focal_gamma) or args.focal_gamma < 0
+        ):
+            parser.error("--focal-gamma must be finite and nonnegative")
         args.precision = args.precision or "4bit"
         args.max_tokens = args.max_tokens or 1024
         train(args)
