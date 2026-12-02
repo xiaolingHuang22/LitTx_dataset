@@ -23,6 +23,7 @@ from transformers import (
 from .data import CHOICES, LABELS, OPTIONS, SYSTEM, metrics, read_split
 
 CONDITIONAL_INDEX = LABELS.index("conditional_treatment")
+NEGATIVE_INDEX = LABELS.index("negative_treatment")
 DEFAULT_MODEL = "Qwen/Qwen3-8B"
 DEFAULT_DATA = Path(__file__).resolve().parents[1] / "dataset"
 
@@ -267,7 +268,7 @@ def training_loss(logits, labels, class_weights, label_smoothing, focal_gamma, l
 
 def train_epoch(
     model, loader, choice_ids, optimizer, accumulation, conditional_weight=1.0, *,
-    label_smoothing=0.0, focal_gamma=None, log_class_prior=None,
+    negative_weight=1.0, label_smoothing=0.0, focal_gamma=None, log_class_prior=None,
 ):
     model.train()
     optimizer.zero_grad(set_to_none=True)
@@ -275,9 +276,12 @@ def train_epoch(
     pending = 0.0
     total_weight = 0.0
     class_weights = None
-    if conditional_weight != 1.0:
-        class_weights = torch.ones(len(LABELS), device=model.device)
-        class_weights[CONDITIONAL_INDEX] = conditional_weight
+    weights_by_label = None
+    if conditional_weight != 1.0 or negative_weight != 1.0:
+        weights_by_label = torch.ones(len(LABELS), dtype=torch.float32)
+        weights_by_label[CONDITIONAL_INDEX] = conditional_weight
+        weights_by_label[NEGATIVE_INDEX] = negative_weight
+        class_weights = weights_by_label.to(model.device)
     for step, (inputs, labels, _) in enumerate(loader, 1):
         logits = choice_logits(model, inputs.to(model.device), choice_ids)
         loss = training_loss(
@@ -286,9 +290,8 @@ def train_epoch(
         )
         loss.backward()
         batch_weight = len(labels)
-        if class_weights is not None:
-            conditional_count = (labels == CONDITIONAL_INDEX).sum().item()
-            batch_weight = len(labels) - conditional_count + conditional_weight * conditional_count
+        if weights_by_label is not None:
+            batch_weight = weights_by_label[labels].sum().item()
         pending += batch_weight
         total_weight += batch_weight
         running_loss += float(loss.detach())
@@ -362,7 +365,7 @@ def train(args, *, adapter=None, first_epoch=1):
         objective = "focal"
     elif args.label_smoothing:
         objective = "smoothed cross-entropy"
-    elif args.conditional_loss_weight != 1.0:
+    elif args.conditional_loss_weight != 1.0 or args.negative_loss_weight != 1.0:
         objective = "weighted cross-entropy"
 
     config = {
@@ -374,12 +377,14 @@ def train(args, *, adapter=None, first_epoch=1):
         "max_tokens": args.max_tokens,
         "epochs": args.epochs,
         "save_every_epoch": args.save_every_epoch,
+        "early_stopping_patience": args.early_stopping_patience,
         "batch_size": args.batch_size,
         "eval_batch_size": args.eval_batch_size,
         "accumulation": args.accumulation,
         "learning_rate": args.learning_rate,
         "training_objective": objective,
         "conditional_loss_weight": args.conditional_loss_weight,
+        "negative_loss_weight": args.negative_loss_weight,
         "label_smoothing": args.label_smoothing,
         "focal_gamma": args.focal_gamma,
         "balanced_softmax_train_counts": prior_counts,
@@ -395,11 +400,13 @@ def train(args, *, adapter=None, first_epoch=1):
         )
     write_json(args.output_dir / f"{prefix}run.json", config)
     best_score = -math.inf
+    best_epoch = first_epoch - 1
     history = []
     for epoch in range(first_epoch, first_epoch + args.epochs):
         loss = train_epoch(
             model, train_loader, choice_ids, optimizer, args.accumulation,
             conditional_weight=args.conditional_loss_weight,
+            negative_weight=args.negative_loss_weight,
             label_smoothing=args.label_smoothing,
             focal_gamma=args.focal_gamma,
             log_class_prior=log_class_prior,
@@ -420,8 +427,15 @@ def train(args, *, adapter=None, first_epoch=1):
             model.save_pretrained(args.output_dir / checkpoint)
         if improved:
             best_score = result["micro_f1"]
+            best_epoch = epoch
             write_json(args.output_dir / f"{prefix}best.json", {"checkpoint": checkpoint, **result})
             write_json(args.output_dir / f"{prefix}best-val-predictions.json", rows)
+        if args.early_stopping_patience is not None and epoch - best_epoch >= args.early_stopping_patience:
+            print(
+                f"Early stopping at epoch {epoch}. Validation micro-F1 last improved at epoch {best_epoch}.",
+                flush=True,
+            )
+            break
 
 
 def continue_training(args, settings):
@@ -444,6 +458,7 @@ def continue_training(args, settings):
             last_epoch = max(last_epoch, int(next(value for value in match.groups() if value)))
     first_epoch = last_epoch + 1
     settings.setdefault("conditional_loss_weight", 1.0)
+    settings.setdefault("negative_loss_weight", 1.0)
     settings.setdefault("label_smoothing", 0.0)
     settings.setdefault("focal_gamma", None)
     settings.update(
@@ -451,11 +466,12 @@ def continue_training(args, settings):
         data_dir=args.data_dir,
         output_dir=args.run_dir,
         epochs=args.additional_epochs,
+        early_stopping_patience=args.early_stopping_patience,
         save_every_epoch=True,
     )
     print(
         f"Continuing from {checkpoint} with fresh AdamW. "
-        f"Writing epochs {first_epoch}–{first_epoch + args.additional_epochs - 1} "
+        f"Planned epoch records: {first_epoch}–{first_epoch + args.additional_epochs - 1} "
         "after the existing run records.",
         flush=True,
     )
@@ -558,6 +574,11 @@ def main():
         "--checkpoint-epoch", type=positive_int,
         help="Start from this saved epoch. By default use the original best adapter.",
     )
+    for command in (training, continuation):
+        command.add_argument(
+            "--early-stopping-patience", type=positive_int,
+            help="Stop after this many epochs without a higher validation micro-F1.",
+        )
     for command in (training, evaluation):
         command.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
         command.add_argument("--precision", choices=("4bit", "full"))
@@ -580,6 +601,10 @@ def main():
     objective.add_argument(
         "--conditional-loss-weight", type=positive_float, default=1.0,
         help="Training cross-entropy weight for Conditional Treatment examples.",
+    )
+    objective.add_argument(
+        "--negative-loss-weight", type=positive_float, default=1.0,
+        help="Training cross-entropy weight for Negative Treatment examples.",
     )
     objective.add_argument(
         "--label-smoothing", type=float, default=0.0,

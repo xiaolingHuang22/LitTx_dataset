@@ -328,6 +328,48 @@ littx_python -m decoder_project.run eval --run-dir "$biobart_run" \
   --split test --output "${biobart_run}-test.json"
 ```
 
+### Run longer BioBART training
+
+In the four-epoch BioBART run, epoch 4 had the lowest validation cross-entropy (0.8267) and highest validation micro-F1 (65.02 on the 0–100 scale). This gives a reason to extend the run. Four epochs of improvement leave open whether performance later plateaus or declines.
+
+For uninterrupted training, start a fresh adapter using the same pinned `biobart_args` from above. Set the epoch cap to suit the GPU allocation. The optional patience flag below stops after three completed epochs without a higher validation micro-F1. Omit it to run exactly the specified number of epochs. The best checkpoint still comes from validation micro-F1.
+
+```bash
+biobart_epochs=12
+biobart_long_run="runs/biobart-v2-long-seed42-${biobart_epochs}ep"
+
+littx_python -m decoder_project.run train "${biobart_args[@]}" \
+  --seed 42 --epochs "$biobart_epochs" --early-stopping-patience 3 \
+  --output-dir "$biobart_long_run"
+
+littx_python -m decoder_project.run eval --run-dir "$biobart_long_run" \
+  --split val --output "${biobart_long_run}-val.json"
+```
+
+For an in-place follow-up instead, warm-start the existing four-epoch adapter. The following can write up to eight additional epochs, starting from the saved epoch-4 weights. It starts a new AdamW optimizer and writes a separate continuation curve and best-checkpoint record. Standalone evaluation of a continued checkpoint uses `eval --checkpoint-epoch N` as in the [Qwen continuation instructions](#continue-an-existing-qwen-run).
+
+```bash
+littx_python -m decoder_project.run continue --run-dir runs/biobart-v2-lora-seed42 \
+  --checkpoint-epoch 4 --additional-epochs 8 --early-stopping-patience 3
+```
+
+### Try weighting Negative Treatment
+
+The epoch-4 validation confusion matrix contains zero Negative Treatment predictions. That class has eight training examples and four validation examples. As a separate ablation after the longer unweighted run, double its training cross-entropy weight and keep the other settings fixed. This doubles the relative weight of each gold Negative Treatment example. Validation and test still use the original argmax and unweighted cross-entropy.
+
+```bash
+biobart_weighted_run="runs/biobart-v2-negative-weight2-seed42-${biobart_epochs}ep"
+
+littx_python -m decoder_project.run train "${biobart_args[@]}" \
+  --seed 42 --epochs "$biobart_epochs" --early-stopping-patience 3 \
+  --negative-loss-weight 2 --output-dir "$biobart_weighted_run"
+
+littx_python -m decoder_project.run eval --run-dir "$biobart_weighted_run" \
+  --split val --output "${biobart_weighted_run}-val.json"
+```
+
+Check validation micro-F1 and report the Negative Treatment true positives and false positives alongside its precision and recall. With four validation positives, macro-F1 can move sharply on a single example. Fix the checkpoint and settings on validation before running the exploratory test evaluation.
+
 ## Compare results
 
 Each evaluation JSON contains the aggregate and per-class metrics, confusion matrix (gold rows, predicted columns), and one prediction with the four choice probabilities per LitTx ID. Scores are fractions. Multiply by 100 for comparison with the paper.
