@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import math
+import re
 from pathlib import Path
 
 import torch
@@ -104,9 +105,11 @@ def load_model(model_id, revision, precision, training, adapter=None):
             f"{exc}"
         ) from None
     resolved_revision = getattr(model.config, "_commit_hash", None) or revision
-    if training:
-        if precision == "4bit":
-            model = prepare_model_for_kbit_training(model)
+    if training and precision == "4bit":
+        model = prepare_model_for_kbit_training(model)
+    if adapter:
+        model = PeftModel.from_pretrained(model, adapter, is_trainable=training)
+    elif training:
         model = get_peft_model(model, LoraConfig(
             task_type=task_type,
             r=16,
@@ -114,8 +117,6 @@ def load_model(model_id, revision, precision, training, adapter=None):
             lora_dropout=0.05,
             target_modules="all-linear",
         ))
-    elif adapter:
-        model = PeftModel.from_pretrained(model, adapter)
     return model, tokenizer, resolved_revision
 
 
@@ -306,12 +307,12 @@ def train_epoch(
     return running_loss / total_weight
 
 
-def save_loss_history(output_dir, history, objective):
+def save_loss_history(output_dir, history, objective, prefix=""):
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
     from matplotlib.ticker import MaxNLocator
 
-    with (output_dir / "loss.csv").open("w", newline="", encoding="utf-8") as file:
+    with (output_dir / f"{prefix}loss.csv").open("w", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
         writer.writerow(("epoch", "train_loss", "val_loss"))
         writer.writerows(history)
@@ -325,16 +326,18 @@ def save_loss_history(output_dir, history, objective):
     ax.set(xlabel="Epoch", ylabel="Mean loss")
     ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     ax.legend()
-    figure.savefig(output_dir / "loss.png", dpi=150)
+    figure.savefig(output_dir / f"{prefix}loss.png", dpi=150)
 
 
-def train(args):
-    if args.output_dir.exists() and any(args.output_dir.iterdir()):
+def train(args, *, adapter=None, first_epoch=1):
+    if adapter is None and args.output_dir.exists() and any(args.output_dir.iterdir()):
         raise SystemExit("Choose an empty --output-dir for a new training run.")
     examples = read_split(args.data_dir, "train", args.limit)
     validation = read_split(args.data_dir, "val", args.limit)
     model_id = args.model_id or DEFAULT_MODEL
-    model, tokenizer, revision = load_model(model_id, args.revision, args.precision, training=True)
+    model, tokenizer, revision = load_model(
+        model_id, args.revision, args.precision, training=True, adapter=adapter
+    )
     train_rows, choice_ids = encode(tokenizer, examples, args.max_tokens, model.config)
     val_rows, val_choices = encode(tokenizer, validation, args.max_tokens, model.config)
     if choice_ids != val_choices:
@@ -382,10 +385,18 @@ def train(args):
         "balanced_softmax_train_counts": prior_counts,
         "limit": args.limit,
     }
-    write_json(args.output_dir / "run.json", config)
+    prefix = ""
+    if adapter is not None:
+        prefix = f"continuation-{first_epoch}-"
+        config.update(
+            source_checkpoint=adapter.name,
+            first_epoch=first_epoch,
+            optimizer_state_restored=False,
+        )
+    write_json(args.output_dir / f"{prefix}run.json", config)
     best_score = -math.inf
     history = []
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(first_epoch, first_epoch + args.epochs):
         loss = train_epoch(
             model, train_loader, choice_ids, optimizer, args.accumulation,
             conditional_weight=args.conditional_loss_weight,
@@ -397,7 +408,7 @@ def train(args):
         result.update(epoch=epoch, train_loss=loss)
         write_json(args.output_dir / f"val-epoch-{epoch}.json", result)
         history.append((epoch, loss, result["loss"]))
-        save_loss_history(args.output_dir, history, objective)
+        save_loss_history(args.output_dir, history, objective, prefix)
         print(
             f"Epoch {epoch}: train loss {loss:.4f}, val loss {result['loss']:.4f}, "
             f"val micro-F1 {result['micro_f1']:.4f}",
@@ -409,8 +420,47 @@ def train(args):
             model.save_pretrained(args.output_dir / checkpoint)
         if improved:
             best_score = result["micro_f1"]
-            write_json(args.output_dir / "best.json", {"checkpoint": checkpoint, **result})
-            write_json(args.output_dir / "best-val-predictions.json", rows)
+            write_json(args.output_dir / f"{prefix}best.json", {"checkpoint": checkpoint, **result})
+            write_json(args.output_dir / f"{prefix}best-val-predictions.json", rows)
+
+
+def continue_training(args, settings):
+    if args.checkpoint_epoch is None:
+        best = json.loads((args.run_dir / "best.json").read_text(encoding="utf-8"))
+        checkpoint = best["checkpoint"]
+    else:
+        checkpoint = f"epoch-{args.checkpoint_epoch}"
+    adapter = args.run_dir / checkpoint
+    if not (adapter / "adapter_config.json").is_file():
+        raise FileNotFoundError(f"Adapter is missing from {adapter}")
+
+    # Allocate new epoch numbers beyond existing adapters, logs, and continuation metadata.
+    last_epoch = 0
+    for path in args.run_dir.iterdir():
+        match = re.fullmatch(
+            r"(?:epoch-(\d+)|val-epoch-(\d+)\.json|continuation-(\d+)-run\.json)", path.name
+        )
+        if match:
+            last_epoch = max(last_epoch, int(next(value for value in match.groups() if value)))
+    first_epoch = last_epoch + 1
+    settings.setdefault("conditional_loss_weight", 1.0)
+    settings.setdefault("label_smoothing", 0.0)
+    settings.setdefault("focal_gamma", None)
+    settings.update(
+        balanced_softmax=settings.get("training_objective") == "balanced softmax",
+        data_dir=args.data_dir,
+        output_dir=args.run_dir,
+        epochs=args.additional_epochs,
+        save_every_epoch=True,
+    )
+    print(
+        f"Continuing from {checkpoint} with fresh AdamW. "
+        f"Writing epochs {first_epoch}–{first_epoch + args.additional_epochs - 1} "
+        "after the existing run records.",
+        flush=True,
+    )
+    set_seed(settings["seed"])
+    train(argparse.Namespace(**settings), adapter=adapter, first_epoch=first_epoch)
 
 
 def run_evaluation(args):
@@ -500,6 +550,14 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     training = commands.add_parser("train", help="Fine-tune on train and select on validation.")
     evaluation = commands.add_parser("eval", help="Evaluate a frozen model or a saved adapter.")
+    continuation = commands.add_parser("continue", help="Train further from a saved adapter with fresh AdamW.")
+    continuation.add_argument("--run-dir", type=Path, required=True)
+    continuation.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
+    continuation.add_argument("--additional-epochs", type=positive_int, required=True)
+    continuation.add_argument(
+        "--checkpoint-epoch", type=positive_int,
+        help="Start from this saved epoch. By default use the original best adapter.",
+    )
     for command in (training, evaluation):
         command.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
         command.add_argument("--precision", choices=("4bit", "full"))
@@ -552,6 +610,16 @@ def main():
     args = parser.parse_args()
     if args.command == "rescore":
         rescore_predictions(args)
+        return
+    if args.command == "continue":
+        import fcntl
+
+        with (args.run_dir / "run.json").open("r+", encoding="utf-8") as config_file:
+            try:
+                fcntl.flock(config_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit(f"Another continuation is active in {args.run_dir}.") from None
+            continue_training(args, json.load(config_file))
         return
     set_seed(args.seed)
     if args.command == "train":

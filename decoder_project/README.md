@@ -262,6 +262,72 @@ Compare reloaded validation micro-F1 first. Track macro-F1, Conditional Treatmen
 
 Record both seeds if you run the replication, including runs that do not improve. For additional test evaluation, fix the objective and settings on validation first, then use the standard held-out test command with the chosen run directory. Label new test comparisons exploratory because the official test set has already been inspected.
 
+## Continue an existing Qwen run
+
+Use the original run directory on Cheaha after defining `littx_python`. The following command loads the original best unweighted adapter and trains it for four additional epochs using the settings in its `run.json`. Use one training job per run directory.
+
+```bash
+qwen_run=runs/qwen3-lora
+littx_python -m decoder_project.run continue --run-dir "$qwen_run" \
+  --additional-epochs 4
+```
+
+The original checkpoints saved adapter weights. AdamW moments and the training RNG state were never saved, so this is a **warm-start continuation with fresh AdamW**. It tests how much the saved adapter can learn or overfit with further updates. For example, if your best adapter was epoch 3 and the original run logged through epoch 4, the new records are numbered 5–8 for storage, and their trajectory starts from the epoch-3 adapter. Use `--checkpoint-epoch N` with the continuation command to start from another saved adapter. The command prints its source checkpoint and the new epoch range. If you used a custom dataset location, supply the same `--data-dir`.
+
+The command keeps the original `run.json`, `best.json`, and loss plot. It appends new `val-epoch-*.json` files and saves each continued adapter. The continuation writes its own `continuation-<first-epoch>-run.json`, best checkpoint record, and loss CSV and PNG. Compare the warm-start validation trajectory with the original best checkpoint. Report rising ordinary validation cross-entropy alongside changes in micro-F1 and Conditional Treatment F1.
+
+To reload a continued adapter, pass its epoch number explicitly. For the example starting at record 5, this evaluates the best checkpoint from that continuation. Set `first_epoch` to the first number printed by your command.
+
+```bash
+first_epoch=5
+best_epoch=$(littx_python -c 'import json, sys; from pathlib import Path; print(json.loads(Path(sys.argv[1]).read_text())["epoch"])' \
+  "$qwen_run/continuation-${first_epoch}-best.json")
+
+littx_python -m decoder_project.run eval --run-dir "$qwen_run" \
+  --checkpoint-epoch "$best_epoch" --split val \
+  --output "$qwen_run/continuation-${first_epoch}-best-reloaded-val.json"
+```
+
+Use the same evaluation command with the last recorded epoch to measure the change from the best continued checkpoint. Omitting `--checkpoint-epoch` still selects the original best adapter. You can likewise warm-start the focal run using its original directory, such as `runs/qwen3-focal-seed42`, to preserve the focal settings from its metadata.
+
+## Run the BioBART encoder–decoder comparison
+
+[BioBART-v2-large](https://huggingface.co/GanjinZero/biobart-v2-large) uses the same LitTx splits and A–D choice scoring. Use the existing Singularity environment and Hugging Face cache. With `--precision full` on the A100, the model uses BF16 base weights and trains LoRA adapters. BioBART has its own adapter directory because its weights are incompatible with the Qwen adapter.
+
+Start with frozen validation. This also verifies model loading and tokenization. If you already have this result, reuse that JSON.
+
+```bash
+biobart_model=GanjinZero/biobart-v2-large
+biobart_run=runs/biobart-v2-lora-seed42
+
+littx_python -m decoder_project.run eval --model-id "$biobart_model" \
+  --precision full --split val --output runs/biobart-v2-frozen-val.json
+```
+
+Pin the revision recorded in the frozen evaluation, then train and reload the selected BioBART adapter. If the adapter already exists, skip the training line and use its existing directory.
+
+```bash
+biobart_revision=$(littx_python -c 'import json; from pathlib import Path; print(json.loads(Path("runs/biobart-v2-frozen-val.json").read_text())["metrics"]["revision"] or "")')
+: "${biobart_revision:?The frozen evaluation must record a resolved Hugging Face revision}"
+biobart_args=(--model-id "$biobart_model" --revision "$biobart_revision" --precision full)
+
+littx_python -m decoder_project.run train "${biobart_args[@]}" \
+  --seed 42 --output-dir "$biobart_run"
+
+littx_python -m decoder_project.run eval --run-dir "$biobart_run" \
+  --split val --output "${biobart_run}-val.json"
+```
+
+Once the checkpoint is fixed on validation, run the exploratory test comparison:
+
+```bash
+littx_python -m decoder_project.run eval "${biobart_args[@]}" \
+  --split test --output runs/biobart-v2-frozen-test.json
+
+littx_python -m decoder_project.run eval --run-dir "$biobart_run" \
+  --split test --output "${biobart_run}-test.json"
+```
+
 ## Compare results
 
 Each evaluation JSON contains the aggregate and per-class metrics, confusion matrix (gold rows, predicted columns), and one prediction with the four choice probabilities per LitTx ID. Scores are fractions. Multiply by 100 for comparison with the paper.
