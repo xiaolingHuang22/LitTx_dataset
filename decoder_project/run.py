@@ -1,4 +1,4 @@
-"""Fine-tune and evaluate a Qwen3 causal LM on LitTx."""
+"""Fine-tune and evaluate Qwen3 or BioBART on LitTx."""
 
 import argparse
 import csv
@@ -10,7 +10,14 @@ import torch
 from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
 from torch.nn import functional as F
 from torch.utils.data import DataLoader
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, set_seed
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoModelForSeq2SeqLM,
+    AutoTokenizer,
+    BitsAndBytesConfig,
+    set_seed,
+)
 
 from .data import CHOICES, LABELS, OPTIONS, SYSTEM, metrics, read_split
 
@@ -56,8 +63,19 @@ def load_model(model_id, revision, precision, training, adapter=None):
     if device.type == "cuda":
         free, total = torch.cuda.mem_get_info(device)
         print(f"GPU memory before loading: {free / 2**30:.2f} / {total / 2**30:.2f} GiB free", flush=True)
+    config = AutoConfig.from_pretrained(model_id, revision=revision)
+    model_class = AutoModelForCausalLM
+    task_type = "CAUSAL_LM"
+    if config.is_encoder_decoder:
+        if config.model_type != "bart":
+            raise ValueError("Use a BART-family encoder-decoder checkpoint such as BioBART.")
+        if config.decoder_start_token_id is None or config.bos_token_id is None:
+            raise ValueError("BART requires decoder start and beginning-of-sequence token IDs.")
+        model_class = AutoModelForSeq2SeqLM
+        task_type = "SEQ_2_SEQ_LM"
+
     tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
-    tokenizer.padding_side = "left"
+    tokenizer.padding_side = "right" if config.is_encoder_decoder else "left"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -73,7 +91,7 @@ def load_model(model_id, revision, precision, training, adapter=None):
     try:
         if precision == "4bit":
             check_nf4(device, dtype)
-        model = AutoModelForCausalLM.from_pretrained(model_id, revision=revision, **options)
+        model = model_class.from_pretrained(model_id, config=config, revision=revision, **options)
         if precision == "full":
             model.to(device)
     except torch.OutOfMemoryError as exc:
@@ -90,7 +108,7 @@ def load_model(model_id, revision, precision, training, adapter=None):
         if precision == "4bit":
             model = prepare_model_for_kbit_training(model)
         model = get_peft_model(model, LoraConfig(
-            task_type="CAUSAL_LM",
+            task_type=task_type,
             r=16,
             lora_alpha=32,
             lora_dropout=0.05,
@@ -101,7 +119,37 @@ def load_model(model_id, revision, precision, training, adapter=None):
     return model, tokenizer, resolved_revision
 
 
-def encode(tokenizer, examples, max_tokens):
+def check_prompt_length(example, ids, max_tokens):
+    if len(ids) > max_tokens:
+        raise ValueError(
+            f"{example['id']} has {len(ids)} prompt tokens, above the limit of {max_tokens}. "
+            "Use a supported token limit that preserves the full sentence and entity spans."
+        )
+
+
+def encode_bart(tokenizer, examples, max_tokens):
+    choice_ids = []
+    for letter in CHOICES:
+        tokens = tokenizer.encode(letter, add_special_tokens=False)
+        if len(tokens) != 1 or tokens[0] in tokenizer.all_special_ids:
+            raise ValueError(f"BART tokenizer must encode choice {letter} as one ordinary token.")
+        choice_ids.append(tokens[0])
+    if len(set(choice_ids)) != len(CHOICES):
+        raise ValueError("Answer choices must have distinct token IDs.")
+
+    rows = []
+    for example in examples:
+        prompt = f"{SYSTEM}\n\n{example['text']}\n\n{OPTIONS}"
+        ids = tokenizer.encode(prompt, add_special_tokens=True)
+        check_prompt_length(example, ids, max_tokens)
+        rows.append({"input_ids": ids, "label": example["label"], "id": example["id"]})
+    return rows, choice_ids
+
+
+def encode(tokenizer, examples, max_tokens, config=None):
+    if config is not None and config.is_encoder_decoder:
+        return encode_bart(tokenizer, examples, min(max_tokens, config.max_position_embeddings))
+
     encoded = []
     choice_ids = []
     for example in examples:
@@ -115,11 +163,7 @@ def encode(tokenizer, examples, max_tokens):
             enable_thinking=False,
         )
         ids = tokenizer.encode(prefix, add_special_tokens=False)
-        if len(ids) > max_tokens:
-            raise ValueError(
-                f"{example['id']} has {len(ids)} prompt tokens. Increase --max-tokens "
-                "to preserve the full sentence and marked entities."
-            )
+        check_prompt_length(example, ids, max_tokens)
         row_choices = []
         for letter in CHOICES:
             with_answer = tokenizer.encode(prefix + letter, add_special_tokens=False)
@@ -148,8 +192,17 @@ def batches(rows, tokenizer, batch_size, shuffle=False):
 
 
 def choice_logits(model, inputs, choice_ids):
-    # Left padding aligns the answer position across the batch.
-    output = model(**inputs, use_cache=False, logits_to_keep=1)
+    if model.config.is_encoder_decoder:
+        # BART shifts targets [BOS, letter, EOS] right by prepending its decoder start ID.
+        # The prefix [decoder start, BOS] exposes the letter position without the answer.
+        prefix = inputs["input_ids"].new_tensor([
+            model.config.decoder_start_token_id, model.config.bos_token_id
+        ])
+        decoder_input_ids = prefix.expand(inputs["input_ids"].shape[0], -1)
+        output = model(**inputs, decoder_input_ids=decoder_input_ids, use_cache=False)
+    else:
+        # Left padding aligns the final prompt position across the batch.
+        output = model(**inputs, use_cache=False, logits_to_keep=1)
     return output.logits[:, -1, choice_ids].float()
 
 
@@ -282,8 +335,8 @@ def train(args):
     validation = read_split(args.data_dir, "val", args.limit)
     model_id = args.model_id or DEFAULT_MODEL
     model, tokenizer, revision = load_model(model_id, args.revision, args.precision, training=True)
-    train_rows, choice_ids = encode(tokenizer, examples, args.max_tokens)
-    val_rows, val_choices = encode(tokenizer, validation, args.max_tokens)
+    train_rows, choice_ids = encode(tokenizer, examples, args.max_tokens, model.config)
+    val_rows, val_choices = encode(tokenizer, validation, args.max_tokens, model.config)
     if choice_ids != val_choices:
         raise ValueError("Answer choice token IDs differ between training and validation.")
     train_loader = batches(train_rows, tokenizer, args.batch_size, shuffle=True)
@@ -311,11 +364,13 @@ def train(args):
 
     config = {
         "model_id": model_id,
+        "model_type": model.config.model_type,
         "revision": revision,
         "precision": args.precision,
         "seed": args.seed,
         "max_tokens": args.max_tokens,
         "epochs": args.epochs,
+        "save_every_epoch": args.save_every_epoch,
         "batch_size": args.batch_size,
         "eval_batch_size": args.eval_batch_size,
         "accumulation": args.accumulation,
@@ -348,10 +403,12 @@ def train(args):
             f"val micro-F1 {result['micro_f1']:.4f}",
             flush=True,
         )
-        if result["micro_f1"] > best_score:
-            best_score = result["micro_f1"]
-            checkpoint = f"epoch-{epoch}"
+        improved = result["micro_f1"] > best_score
+        checkpoint = f"epoch-{epoch}"
+        if improved or args.save_every_epoch:
             model.save_pretrained(args.output_dir / checkpoint)
+        if improved:
+            best_score = result["micro_f1"]
             write_json(args.output_dir / "best.json", {"checkpoint": checkpoint, **result})
             write_json(args.output_dir / "best-val-predictions.json", rows)
 
@@ -361,10 +418,16 @@ def run_evaluation(args):
     run = {}
     if args.run_dir:
         run = json.loads((args.run_dir / "run.json").read_text(encoding="utf-8"))
-        best = json.loads((args.run_dir / "best.json").read_text(encoding="utf-8"))
-        adapter = args.run_dir / best["checkpoint"]
+        if args.checkpoint_epoch is None:
+            best = json.loads((args.run_dir / "best.json").read_text(encoding="utf-8"))
+            checkpoint = best["checkpoint"]
+        else:
+            checkpoint = f"epoch-{args.checkpoint_epoch}"
+        adapter = args.run_dir / checkpoint
         if not (adapter / "adapter_config.json").is_file():
-            raise FileNotFoundError(f"Adapter is missing from {adapter}")
+            raise FileNotFoundError(
+                f"Adapter is missing from {adapter}. To retain every epoch, train with --save-every-epoch."
+            )
     model_id = run.get("model_id") or args.model_id or DEFAULT_MODEL
     revision = run.get("revision") if run else args.revision
     precision = args.precision or run.get("precision", "4bit")
@@ -373,10 +436,11 @@ def run_evaluation(args):
     model, tokenizer, revision = load_model(
         model_id, revision, precision, training=False, adapter=adapter
     )
-    rows, choice_ids = encode(tokenizer, examples, max_tokens)
+    rows, choice_ids = encode(tokenizer, examples, max_tokens, model.config)
     result, predictions = evaluate(model, batches(rows, tokenizer, args.batch_size), choice_ids)
     result.update(
-        split=args.split, model_id=model_id, revision=revision, precision=precision,
+        split=args.split, model_id=model_id, model_type=model.config.model_type,
+        revision=revision, precision=precision,
         examples=len(rows), limit=args.limit, adapter=str(adapter) if adapter else None,
     )
     if "training_objective" in run:
@@ -435,7 +499,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     training = commands.add_parser("train", help="Fine-tune on train and select on validation.")
-    evaluation = commands.add_parser("eval", help="Evaluate a frozen model or best adapter.")
+    evaluation = commands.add_parser("eval", help="Evaluate a frozen model or a saved adapter.")
     for command in (training, evaluation):
         command.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
         command.add_argument("--precision", choices=("4bit", "full"))
@@ -447,6 +511,10 @@ def main():
     training.add_argument("--revision")
     training.add_argument("--output-dir", type=Path, required=True)
     training.add_argument("--epochs", type=positive_int, default=4)
+    training.add_argument(
+        "--save-every-epoch", action="store_true",
+        help="Save every epoch's adapter while still tracking the best validation micro-F1.",
+    )
     training.add_argument("--eval-batch-size", type=positive_int, default=4)
     training.add_argument("--accumulation", type=positive_int, default=8)
     training.add_argument("--learning-rate", type=float, default=2e-4)
@@ -471,6 +539,10 @@ def main():
     source.add_argument("--model-id")
     source.add_argument("--run-dir", type=Path)
     evaluation.add_argument("--revision")
+    evaluation.add_argument(
+        "--checkpoint-epoch", type=positive_int,
+        help="Evaluate a specific saved epoch from --run-dir instead of the best checkpoint.",
+    )
     evaluation.add_argument("--split", choices=("val", "test"), required=True)
     evaluation.add_argument("--output", type=Path, required=True)
     rescoring = commands.add_parser("rescore", help="Apply a class score multiplier to saved evaluation JSON.")
@@ -495,6 +567,8 @@ def main():
         args.max_tokens = args.max_tokens or 1024
         train(args)
     else:
+        if args.checkpoint_epoch is not None and not args.run_dir:
+            parser.error("--checkpoint-epoch requires --run-dir")
         if args.run_dir and args.revision:
             parser.error("--run-dir already determines the model revision")
         run_evaluation(args)
