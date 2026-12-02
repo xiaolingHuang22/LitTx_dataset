@@ -1,6 +1,9 @@
-# Reproduce the Qwen3-8B LitTx experiments
+# Reproduce the Qwen3-8B and BioBART LitTx experiments
 
-This guide reproduces the decoder experiments in [the poster content document](LitTx_Qwen3_Poster_Content.docx). It also documents the optional extended Qwen and BioBART experiments. All runs use the official four-way task and the original LitTx splits.
+This guide reproduces the experiments in [the poster content document](LitTx_Qwen3_Poster_Content.docx). All runs use the official four-way task and the original LitTx splits.
+
+- **Qwen3-8B** is an 8B-parameter causal decoder. We disable thinking, use its chat template, and score the next token over choices A–D. Fine-tuning uses rank-16 QLoRA with a 4-bit NF4 backbone. [Model card](https://huggingface.co/Qwen/Qwen3-8B)
+- **BioBART-v2-large** is a biomedical BART model with a 12-layer encoder and a 12-layer decoder. The encoder reads the marked sentence and options. The decoder scores the same four choices using a fixed start prefix. Fine-tuning uses rank-16 LoRA and BF16 base weights on the Cheaha A100. [Model card](https://huggingface.co/GanjinZero/biobart-v2-large) · [Upstream project](https://github.com/GanjinZero/BioBART)
 
 ## 1. Check out the project and prepare the container
 
@@ -83,7 +86,7 @@ done
 
 ## 4. Train each adapter and reload its best checkpoint for validation
 
-All full runs use the default marked-entity prompt, the pinned model revision, rank-16 LoRA, AdamW at `2e-4`, four epochs, and 16 examples per full accumulated update. Training-time validation uses a batch size of 4 and chooses the highest micro-F1 epoch. The standalone validation command reloads the saved adapter and uses a batch size of 2, matching the reported validation comparisons. Report results consistently from the standalone exports.
+These four-epoch Qwen runs use the default marked-entity prompt, the pinned model revision, rank-16 LoRA, AdamW at `2e-4`, four epochs, and 16 examples per full accumulated update. Training-time validation uses a batch size of 4 and chooses the highest micro-F1 epoch. The standalone validation command reloads the saved adapter and uses a batch size of 2, matching the reported validation comparisons. Report results consistently from the standalone exports.
 
 Define this helper after `littx_python`:
 
@@ -124,6 +127,8 @@ run_loss_experiment focal 43 --focal-gamma 1
 run_loss_experiment focal 44 --focal-gamma 1
 ```
 
+The Qwen weighting runs emphasize gold **Conditional Treatment** examples because the class has 115 training examples compared with 287 Treats and 295 Other, and the unweighted Qwen adapter recovered only 29 of the 71 Conditional test examples. Weight 1.5 tests a moderate increase in emphasis. Weight 2 tests a stronger increase and its precision cost. Each other class keeps weight 1. Validation and test use the original argmax and unweighted cross-entropy.
+
 Keep the seed-42 comparison settings for each run. Compare the **validation** loss across methods because the training objective changes. For each configuration, the run directory contains:
 
 | Output | Purpose |
@@ -152,7 +157,7 @@ done
 
 On the original validation export, 1× gave **67.81 / 53.21** micro/macro-F1, 2× gave **69.15 / 55.90**, and 4× gave **72.00 / 59.48**. The poster uses the 4× result as a validation-only exploratory finding.
 
-## 6. Reproduce the official test comparisons
+## 6. Reproduce the official Qwen test comparisons
 
 Use the selected adapter from step 4. Keep the ordinary argmax for these comparisons. The unweighted seed-42 result is the primary test comparison and the weighted results are follow-ups.
 
@@ -178,88 +183,100 @@ jq '.metrics | {label_order, confusion_matrix, per_class}' \
   "$LITTX_RUNS"/{ce,focal}-seed44-val.json
 ```
 
+The following extracts the paper-style F1 columns from the six test exports after you have run sections 6 and 9. The scores are multiplied by 100.
+
+```bash
+jq '.metrics | {
+  split, model_id, adapter,
+  f1: ([.per_class.treats.f1, .per_class.conditional_treatment.f1,
+        .per_class.negative_treatment.f1, .micro_f1, .macro_f1] | map(. * 100))
+}' "$LITTX_RUNS"/{frozen,ce-seed42,weight1p5-seed42,weight2-seed42,biobart-v2-frozen,biobart-v2-unweighted-epoch8}-test.json
+```
+
+### Reference test results
+
+The table follows Table 3 of the LitTx paper and uses F1 on the 0–100 scale. Other stays in the four-way prediction task. Its F1 is available in the JSON, while the published micro-F1 and macro-F1 aggregate only the three named relations. The six project rows come from the archived test exports on the same 422 examples.
+
+| Model or training objective | Treats | Conditional Treatment | Negative Treatment | Micro-F1 | Macro-F1 |
+|:---|---:|---:|---:|---:|---:|
+| Published PURE–BiomedBERT | 67.90 | 56.90 | 33.30 | 64.10 | 52.70 |
+| Published T5-3B | 70.20 | 53.00 | 40.00 | 64.70 | 54.40 |
+| Published Llama-3.1-8B-Instruct | 72.10 | 60.10 | 75.00 | 67.80 | 69.10 |
+| Frozen Qwen3-8B | 58.02 | 9.41 | 18.18 | 49.11 | 28.54 |
+| Qwen3-8B + QLoRA, unweighted | 75.39 | 53.70 | 75.00 | 70.02 | 68.03 |
+| Qwen3-8B + QLoRA, 1.5× Conditional weight | 70.59 | 60.93 | 75.00 | 67.53 | 68.84 |
+| Qwen3-8B + QLoRA, 2× Conditional weight | 71.03 | 64.67 | 66.67 | 68.67 | 67.46 |
+| Frozen BioBART-v2-large | 21.76 | 0.00 | 0.00 | 16.56 | 7.25 |
+| BioBART-v2-large + LoRA, unweighted (epoch 8) | 65.35 | 60.56 | 0.00 | 63.25 | 41.97 |
+
 For the seed comparison, report each pair of reloaded validation scores and the descriptive mean over all three seeds. For the validation-loss figure, use `val_loss` from the seed-42 `loss.csv` files for smoothing, focal, and Balanced Softmax. For the test table and the interpretation of Conditional false positives, see the [poster content document](LitTx_Qwen3_Poster_Content.docx). Training can vary with package versions, CUDA kernels, and hardware even at the same seed. Preserve `run.json`, `environment.txt`, the evaluation JSONs, and the model revision with your results.
 
-## 8. Extend Qwen training to measure late overfitting
+## 8. Reproduce the longer Qwen diagnostic
 
-Start with the unweighted seed-42 configuration used for the headline Qwen test result. Keep the revision, seed, learning rate, batch settings, and split fixed. Train from the same base model in a fresh directory. This reproduces the first four epochs as closely as the environment permits and extends the trajectory to eight. A run warm-started from the previous best adapter would have a different optimizer state and would skip the intervening parameter updates.
+The 20-epoch seed-42 diagnostic starts from the pinned base model, with uninterrupted AdamW state. It uses a separate output directory from the four-epoch run that supplies the reported Qwen test row.
 
 ```bash
-qwen_long_run="$LITTX_RUNS/qwen3-ce-seed42-8ep"
+qwen_long_run="$LITTX_RUNS/qwen3-ce-seed42-20ep"
 littx_python -m decoder_project.run train --model-id Qwen/Qwen3-8B \
   --revision "$LITTX_REVISION" --precision 4bit --seed 42 \
-  --epochs 8 --learning-rate 2e-4 --batch-size 2 --eval-batch-size 4 \
-  --accumulation 8 --save-every-epoch --output-dir "$qwen_long_run"
+  --epochs 20 --learning-rate 2e-4 --batch-size 2 --eval-batch-size 4 \
+  --accumulation 8 --output-dir "$qwen_long_run"
 ```
 
-Compare validation cross-entropy, micro-F1, and Conditional Treatment F1 over all eight epochs. A falling training loss paired with rising validation loss or declining validation F1 is evidence of late deterioration in this run. A later recovery is also informative. Use `loss.csv` and `val-epoch-*.json` for the trajectory. The optional `--save-every-epoch` retains all eight adapters for standalone evaluation. Budget extra disk space for them. It still writes `best.json` using validation micro-F1.
+Use `loss.csv` and `val-epoch-*.json` to compare the trajectory across epochs. The reported run reached its minimum validation loss at epoch 3 and its best in-training validation micro-F1 at epoch 14. If you need to reload a later epoch that was not selected, pass `--save-every-epoch` at training time and `--checkpoint-epoch N` when evaluating.
 
-Run the following after training. These evaluations let you compare the best and last checkpoints with the same standalone batch size.
+## 9. Reproduce the BioBART comparison
 
-```bash
-littx_python -m decoder_project.run eval --run-dir "$qwen_long_run" \
-  --split val --batch-size 2 --output "${qwen_long_run}-best-val.json"
-
-littx_python -m decoder_project.run eval --run-dir "$qwen_long_run" \
-  --checkpoint-epoch 8 --split val --batch-size 2 \
-  --output "${qwen_long_run}-epoch8-val.json"
-```
-
-If time permits, repeat the extended run with seed 42 and `--focal-gamma 1` in a different output directory. That compares the two trajectories at a matched seed. Cross-entropy and focal validation rankings differed across the previous seeds, so avoid choosing the objective based on whichever single run had the smallest loss spike. Keep the official test split for the already established comparison or a separately labeled exploratory evaluation of a checkpoint fixed on validation.
-
-## 9. Add BioBART-v2-large as an encoder–decoder comparison
-
-[BioBART-v2-large](https://huggingface.co/GanjinZero/biobart-v2-large) is a 12-layer encoder and 12-layer decoder with additional pretraining on biomedical text. This is a domain-matched alternative to the paper's T5 model. The encoder reads the marked sentence, task instruction, and four options. The decoder scores the same A–D choices after its start and beginning-of-sequence tokens. The target answer is supplied only to the loss. We use the official splits, the same class mapping and metrics, and unweighted cross-entropy for the main comparison. See the [BioBART repository](https://github.com/GanjinZero/BioBART).
-
-Use the existing Singularity setup. Pass `--precision full` for BF16 base weights on the Cheaha A100 with rank-16 LoRA. The base weights stay frozen. This setting skips 4-bit quantization. The comparison with Qwen reflects both a model change and a base-weight precision change.
-
-### Smoke test and pin the revision
+Use the same Singularity setup. The model and revision below match the two BioBART test exports. Pass `--precision full` to use BF16 base weights on the Cheaha A100. The base stays frozen during LoRA training. For an offline snapshot, replace the model ID with its container-visible path and omit `--revision`. Use the same pinned snapshot for all steps.
 
 ```bash
 BIOBART_MODEL=GanjinZero/biobart-v2-large
-littx_python -m decoder_project.run train --model-id "$BIOBART_MODEL" \
-  --precision full --epochs 1 --limit 8 --batch-size 1 --eval-batch-size 1 \
-  --output-dir "$LITTX_RUNS/biobart-v2-smoke"
-```
-
-After the smoke test passes, read the resolved Hugging Face revision from the run metadata.
-
-```bash
-BIOBART_REVISION="$(littx_python -c 'import json, sys; from pathlib import Path; print(json.loads(Path(sys.argv[1]).read_text())["revision"] or "")' \
-  "$LITTX_RUNS/biobart-v2-smoke/run.json")"
-: "${BIOBART_REVISION:?The smoke run must record a resolved Hugging Face revision}"
+BIOBART_REVISION=bea4271e90b92356548f5e34eb694376c1db0cc3
 biobart_args=(--model-id "$BIOBART_MODEL" --revision "$BIOBART_REVISION" --precision full)
 ```
 
-For an offline snapshot, skip the revision lookup block and instead set `biobart_args=(--model-id /littx-env/path/to/pinned-snapshot --precision full)` with your actual container-visible path. Use that same snapshot for smoke testing, frozen evaluation, training, and adapter reload.
-
-### Frozen validation, fine-tuning, and reloaded validation
-
-BioBART is a pretrained denoising model, so the frozen run measures how much the common prompt and choice-scoring interface can elicit before adaptation.
+### Frozen validation and test
 
 ```bash
-littx_python -m decoder_project.run eval "${biobart_args[@]}" \
-  --split val --batch-size 2 --output "$LITTX_RUNS/biobart-v2-frozen-val.json"
+for split in val test; do
+  littx_python -m decoder_project.run eval "${biobart_args[@]}" \
+    --split "$split" --batch-size 2 --output "$LITTX_RUNS/biobart-v2-frozen-${split}.json" || break
+done
+```
 
-biobart_run="$LITTX_RUNS/biobart-v2-lora-seed42"
+### Longer unweighted run used in the test table
+
+The four-epoch pilot improved through epoch 4, so the longer run increased the cap to 12 and used three-epoch patience on validation micro-F1. The reported training stopped at epoch 11 and selected epoch 8. The standalone epoch-8 validation score was **69.48 / 45.54** micro/macro-F1.
+
+```bash
+biobart_run="$LITTX_RUNS/biobart-v2-long-seed42-12ep"
 littx_python -m decoder_project.run train "${biobart_args[@]}" \
-  --seed 42 --epochs 4 --learning-rate 2e-4 --batch-size 2 \
-  --eval-batch-size 4 --accumulation 8 --output-dir "$biobart_run"
+  --seed 42 --epochs 12 --early-stopping-patience 3 --learning-rate 2e-4 \
+  --batch-size 2 --eval-batch-size 4 --accumulation 8 --output-dir "$biobart_run"
 
 littx_python -m decoder_project.run eval --run-dir "$biobart_run" \
   --split val --batch-size 2 --output "${biobart_run}-val.json"
-```
-
-### Test the frozen and selected models
-
-Run the test commands after fixing the training and checkpoint selection protocol on validation.
-
-```bash
-littx_python -m decoder_project.run eval "${biobart_args[@]}" \
-  --split test --batch-size 2 --output "$LITTX_RUNS/biobart-v2-frozen-test.json"
 
 littx_python -m decoder_project.run eval --run-dir "$biobart_run" \
-  --split test --batch-size 2 --output "${biobart_run}-test.json"
+  --checkpoint-epoch 8 --split test --batch-size 2 \
+  --output "$LITTX_RUNS/biobart-v2-unweighted-epoch8-test.json"
 ```
 
-The JSONs use the same fields and label order as the Qwen exports and record the base model, revision, precision, and whether an adapter was loaded. Report this as an exploratory architecture comparison because the official test split has already been inspected in the Qwen experiments.
+The test command explicitly selects epoch 8 to document the reported checkpoint. If a fresh run selects a different epoch, use its validation-selected checkpoint by omitting `--checkpoint-epoch`, and give the new export a distinct filename that identifies the selected epoch. For the original four-epoch pilot, use `--epochs 4`, omit the patience flag, and use a separate directory.
+
+### Negative Treatment weighting ablation
+
+The initial BioBART adapter made zero Negative Treatment predictions on validation. This was the rarest label, with eight training examples and four validation examples. Give its gold examples weight 2 to test whether the model recovers missed rare relations. The other classes retain weight 1. The original argmax and unweighted validation cross-entropy keep evaluation comparable.
+
+```bash
+biobart_weighted_run="$LITTX_RUNS/biobart-v2-negative-weight2-seed42-12ep"
+littx_python -m decoder_project.run train "${biobart_args[@]}" \
+  --seed 42 --epochs 12 --early-stopping-patience 3 --learning-rate 2e-4 \
+  --batch-size 2 --eval-batch-size 4 --accumulation 8 \
+  --negative-loss-weight 2 --output-dir "$biobart_weighted_run"
+
+littx_python -m decoder_project.run eval --run-dir "$biobart_weighted_run" \
+  --split val --batch-size 2 --output "${biobart_weighted_run}-val.json"
+```
+
+The reported weighted run stopped at epoch 9 and selected epoch 6. It reached **69.91 / 45.48** validation micro/macro-F1, with zero Negative Treatment true positives and one false positive. The official test table includes the frozen and longer unweighted BioBART exports. This weighting result is a validation comparison.
