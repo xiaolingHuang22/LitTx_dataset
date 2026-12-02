@@ -159,17 +159,17 @@ On the original validation export, 1× gave **67.81 / 53.21** micro/macro-F1, 2�
 
 ## 6. Reproduce the official Qwen test comparisons
 
-Use the selected adapter from step 4. Keep the ordinary argmax for these comparisons. The unweighted seed-42 result is the primary test comparison and the weighted results are follow-ups.
+Use the selected adapter from step 4. Keep the ordinary argmax for these comparisons. The unweighted seed-42 result is the primary comparison. The weighted and loss-ablation evaluations use the same seed for an exploratory comparison. Label smoothing, focal loss, and Balanced Softmax selected epochs 4, 3, and 3, respectively, by validation micro-F1.
 
 ```bash
-for method in ce weight1p5 weight2; do
+for method in ce weight1p5 weight2 smooth focal balanced; do
   run_dir="$LITTX_RUNS/${method}-seed42"
   littx_python -m decoder_project.run eval --run-dir "$run_dir" \
     --split test --batch-size 2 --output "${run_dir}-test.json" || break
 done
 ```
 
-Existing checkpoints from the original runs can also be evaluated by passing `runs/qwen3-lora`, `runs/qwen3-lora-conditional-weight1p5`, or `runs/qwen3-lora-conditional-weight2` directly to `--run-dir`. The poster's training-objective comparison for smoothing, focal, and Balanced Softmax is on validation. Treat any additional evaluation on the already inspected official test split as exploratory.
+Existing checkpoints from the original runs can also be evaluated by passing `runs/qwen3-lora`, `runs/qwen3-lora-conditional-weight1p5`, or `runs/qwen3-lora-conditional-weight2` directly to `--run-dir`. For the original smoothing, focal, and Balanced Softmax runs, use `runs/qwen3-smooth-seed42`, `runs/qwen3-focal-seed42`, and `runs/qwen3-balanced-seed42`, respectively. Keep the three-seed replication results in the validation comparison.
 
 ## 7. Inspect and report the results
 
@@ -183,19 +183,19 @@ jq '.metrics | {label_order, confusion_matrix, per_class}' \
   "$LITTX_RUNS"/{ce,focal}-seed44-val.json
 ```
 
-The following extracts the paper-style F1 columns from the six test exports after you have run sections 6 and 9. The scores are multiplied by 100.
+The following extracts the paper-style F1 columns from the nine test exports after you have run sections 6 and 9. The scores are multiplied by 100.
 
 ```bash
 jq '.metrics | {
   split, model_id, adapter,
   f1: ([.per_class.treats.f1, .per_class.conditional_treatment.f1,
         .per_class.negative_treatment.f1, .micro_f1, .macro_f1] | map(. * 100))
-}' "$LITTX_RUNS"/{frozen,ce-seed42,weight1p5-seed42,weight2-seed42,biobart-v2-frozen,biobart-v2-unweighted-epoch8}-test.json
+}' "$LITTX_RUNS"/{frozen,ce-seed42,weight1p5-seed42,weight2-seed42,smooth-seed42,focal-seed42,balanced-seed42,biobart-v2-frozen,biobart-v2-unweighted-epoch8}-test.json
 ```
 
 ### Reference test results
 
-The table follows Table 3 of the LitTx paper and uses F1 on the 0–100 scale. Other stays in the four-way prediction task. Its F1 is available in the JSON, while the published micro-F1 and macro-F1 aggregate only the three named relations. The six project rows come from the archived test exports on the same 422 examples.
+The table follows Table 3 of the LitTx paper and uses F1 on the 0–100 scale. Other stays in the four-way prediction task. Its F1 is available in the JSON, while the published micro-F1 and macro-F1 aggregate only the three named relations. The nine project rows come from test exports on the same 422 examples. Focal recorded the highest macro-F1 in the seed-42 test comparison (70.30). Unweighted Qwen had the highest micro-F1 (70.02).
 
 | Model or training objective | Treats | Conditional Treatment | Negative Treatment | Micro-F1 | Macro-F1 |
 |:---|---:|---:|---:|---:|---:|
@@ -206,6 +206,9 @@ The table follows Table 3 of the LitTx paper and uses F1 on the 0–100 scale. O
 | Qwen3-8B + QLoRA, unweighted | 75.39 | 53.70 | 75.00 | 70.02 | 68.03 |
 | Qwen3-8B + QLoRA, 1.5× Conditional weight | 70.59 | 60.93 | 75.00 | 67.53 | 68.84 |
 | Qwen3-8B + QLoRA, 2× Conditional weight | 71.03 | 64.67 | 66.67 | 68.67 | 67.46 |
+| Qwen3-8B + QLoRA, label smoothing (0.1) | 72.26 | 54.69 | 75.00 | 67.26 | 67.32 |
+| Qwen3-8B + QLoRA, focal loss (γ = 1) | 73.05 | 62.86 | 75.00 | 69.77 | 70.30 |
+| Qwen3-8B + QLoRA, Balanced Softmax | 72.66 | 63.38 | 50.00 | 69.07 | 62.01 |
 | Frozen BioBART-v2-large | 21.76 | 0.00 | 0.00 | 16.56 | 7.25 |
 | BioBART-v2-large + LoRA, unweighted (epoch 8) | 65.35 | 60.56 | 0.00 | 63.25 | 41.97 |
 
